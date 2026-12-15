@@ -34,6 +34,7 @@ import { writeAgentAuthMode } from '../agent-config.js'
 import { deleteSecret } from '../vault.js'
 import { isFleetTokenSwap, restartFleetAfterTokenSwap, UNVERIFIED_SWAP_NOTICE } from '../fleet-token-swap-restart.js'
 import { notifyOwner } from '../../notify.js'
+import { resolveInstructionFilePath, resolveConfiguredMainCliType } from '../../cli-detector.js'
 
 // DOCKERUX1118: one language switch at a time.
 let langSwitchBusy = false
@@ -174,7 +175,36 @@ export async function noClaudeCredentialYet(): Promise<boolean> {
   return !(await claudeAuthPresent())
 }
 
+function agyAuthPresent(): boolean {
+  if (readEnvValue('GEMINI_API_KEY') || readEnvValue('GOOGLE_API_KEY')) return true
+  if (process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()) return true
+  const agyDir = join(homedir(), '.gemini', 'antigravity-cli')
+  for (const rel of ['oauth_creds.json', 'credentials.json', 'settings.json']) {
+    try {
+      const raw = readFileSync(join(agyDir, rel), 'utf-8').trim()
+      if (raw.length > 2) return true
+    } catch { /* ignore */ }
+  }
+  try {
+    const raw = readFileSync(join(homedir(), '.gemini', 'oauth_creds.json'), 'utf-8').trim()
+    if (raw.length > 2) return true
+  } catch { /* ignore */ }
+  return false
+}
+
+function codexAuthPresent(): boolean {
+  if (readEnvValue('OPENAI_API_KEY') || process.env.OPENAI_API_KEY?.trim()) return true
+  try {
+    const raw = readFileSync(join(homedir(), '.codex', 'auth.json'), 'utf-8').trim()
+    if (raw.length > 2) return true
+  } catch { /* ignore */ }
+  return false
+}
+
 export async function claudeAuthPresent(): Promise<boolean> {
+  const mainCli = resolveConfiguredMainCliType(PROJECT_ROOT)
+  if (mainCli === 'agy') return agyAuthPresent()
+  if (mainCli === 'codex') return codexAuthPresent()
   if (readEnvValue('CLAUDE_CODE_OAUTH_TOKEN')) return true
   if (readEnvValue('ANTHROPIC_API_KEY')) return true
   try {
@@ -424,10 +454,15 @@ export async function tryHandleOnboarding(ctx: RouteContext): Promise<boolean> {
     // the same bun-child/process liveness definition channel-monitor and
     // channel-plugin-unlock already agree on. Fail-closed: any probe error
     // reads as "not live yet" -- the wizard just keeps waiting.
+    const mainCliType = resolveConfiguredMainCliType(PROJECT_ROOT)
     let channelLive = false
     try {
-      const claudePid = getClaudePidForSession(MAIN_CHANNELS_SESSION)
-      channelLive = claudePid != null && hasChannelPluginAlive(claudePid, CHANNEL_PROVIDER)
+      if (mainCliType !== 'claude') {
+        channelLive = agentsRunning()
+      } else {
+        const claudePid = getClaudePidForSession(MAIN_CHANNELS_SESSION)
+        channelLive = claudePid != null && hasChannelPluginAlive(claudePid, CHANNEL_PROVIDER)
+      }
     } catch {
       channelLive = false
     }
@@ -435,6 +470,7 @@ export async function tryHandleOnboarding(ctx: RouteContext): Promise<boolean> {
       identityConfirmed: identityConfirmed(),
       currentAgentName: readEnvValue('BRAND_NAME') || readEnvValue('BOT_NAME') || 'Marveen',
       currentOwnerName: readEnvValue('OWNER_NAME') || '',
+      mainCliType,
       claudeAuthPresent: claude,
       agentsRunning: running,
       channelConfigured: ch,
@@ -648,7 +684,9 @@ export async function tryHandleOnboarding(ctx: RouteContext): Promise<boolean> {
     // Persona files: the agent introduces itself by this name. Never touches
     // owner/access config, only the two persona documents.
     try {
-      for (const f of [join(PROJECT_ROOT, 'CLAUDE.md'), join(PROJECT_ROOT, 'SOUL.md')]) {
+      const instructionTarget = resolveInstructionFilePath(PROJECT_ROOT)
+      for (const f of new Set([instructionTarget, join(PROJECT_ROOT, 'CLAUDE.md'), join(PROJECT_ROOT, 'SOUL.md')])) {
+        if (!existsSync(f)) continue
         renameInPersonaFile(f, prevAgentName, agentName)
         if (prevOwnerName) renameInPersonaFile(f, prevOwnerName, ownerName)
       }
@@ -699,10 +737,34 @@ export async function tryHandleOnboarding(ctx: RouteContext): Promise<boolean> {
       refuseOwner(res, OWNER_SESSION_REQUIRED.error)
       return true
     }
-    let body: { token?: string; apiKey?: string; routerKey?: string; routerModel?: string; useStoredRouterKey?: boolean } = {}
+    let body: { token?: string; apiKey?: string; provider?: string; routerKey?: string; routerModel?: string; useStoredRouterKey?: boolean } = {}
     const raw = await readBodyOrRefuse(req, res)
     if (!raw) return true
     try { body = JSON.parse(raw.toString()) as typeof body } catch { /* empty */ }
+    const provider = (body.provider ?? '').trim().toLowerCase()
+    if (provider === 'agy' || provider === 'codex') {
+      const key = (body.apiKey ?? body.token ?? '').trim()
+      if (!key) { json(res, { error: 'apiKey szukseges.', reason: 'missing' }, 400); return true }
+      if (/[\r\n\0]/.test(key)) { json(res, { error: 'A kulcs nem tartalmazhat sortorest.', reason: 'bad-key' }, 400); return true }
+      const hadAuthBefore = await claudeAuthPresent()
+      const envKey = provider === 'agy' ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY'
+      try {
+        setEnvKey(envKey, key)
+      } catch (err) {
+        logger.error({ err, envKey }, 'onboarding: failed to persist provider API key to .env')
+        json(res, { error: 'Nem sikerult elmenteni az .env-be.', reason: 'write-failed' }, 500)
+        return true
+      }
+      let restarted = false
+      let restartError: string | null = null
+      if (!hadAuthBefore && agentsRunning()) {
+        const r = await hardRestartMarveenChannels()
+        restarted = r.ok
+        if (!r.ok) restartError = r.error || 'restart failed'
+      }
+      json(res, restartError ? { ok: true, verified: true, restarted, restartError } : { ok: true, verified: true, restarted })
+      return true
+    }
 
     // HOSTINGERROUTER1122 (Samu 83036): the Hostinger AI Router, this step's second choice, offered on a Hostinger
     // install only and never preselected. Same gate as the subscription token above; the same rules and the same write

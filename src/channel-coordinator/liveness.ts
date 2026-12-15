@@ -11,16 +11,17 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { resolveFromPath } from '../platform.js'
+import { makeLazyBinResolver } from '../platform.js'
 import { logger } from '../logger.js'
 import { PROJECT_ROOT } from '../config.js'
 import { channelStateDir, type ChannelProviderType } from '../channel-provider.js'
 import { agentDir } from '../web/agent-config.js'
 import { matchesProviderPollerCmd } from './provider-poller-match.js'
+import { resolveConfiguredMainCliType } from '../cli-detector.js'
 import { exactTmuxTarget } from '../tmux-target.js'
 import { stateDirPluginPollerPids } from '../web/channel-poller-reap.js'
 
-const TMUX = resolveFromPath('tmux')
+const tmuxBin = makeLazyBinResolver('tmux')
 const execFileAsync = promisify(execFile)
 
 // Keep in sync with channel-monitor.ts. The scheduled keepalive refreshes
@@ -37,13 +38,19 @@ export const RESPAWN_STAMP_FILE = join(PROJECT_ROOT, 'store', '.channel-last-res
 
 export function getClaudePidForSession(session: string): number | null {
   try {
-    const out = execFileSync(TMUX, ['list-panes', '-t', exactTmuxTarget(session), '-F', '#{pane_pid}'], { timeout: 3000, encoding: 'utf-8' })
+    const out = execFileSync(tmuxBin(), ['list-panes', '-t', exactTmuxTarget(session), '-F', '#{pane_pid}'], { timeout: 3000, encoding: 'utf-8' })
     const panePid = parseInt(out.trim().split('\n')[0], 10)
     if (!panePid) return null
     const cmd = execFileSync('/bin/ps', ['-p', String(panePid), '-o', 'comm='], { timeout: 3000, encoding: 'utf-8' }).trim()
-    if (cmd === 'claude' || cmd.endsWith('/claude')) return panePid
+    if (cmd === 'claude' || cmd.endsWith('/claude') || cmd === 'codex' || cmd.endsWith('/codex') || cmd === 'agy' || cmd.endsWith('/agy')) return panePid
+    for (const bin of ['claude', 'codex', 'agy']) {
+      try {
+        const child = execFileSync('/usr/bin/pgrep', ['-P', String(panePid), '-x', bin], { timeout: 3000, encoding: 'utf-8' }).trim()
+        if (child) return parseInt(child.split('\n')[0], 10)
+      } catch { /* none */ }
+    }
     try {
-      const child = execFileSync('/usr/bin/pgrep', ['-P', String(panePid), '-x', 'claude'], { timeout: 3000, encoding: 'utf-8' }).trim()
+      const child = execFileSync('/usr/bin/pgrep', ['-P', String(panePid), '-f', '(?:^|/)(?:claude|codex|agy)(?:\\s|$)'], { timeout: 3000, encoding: 'utf-8' }).trim()
       if (child) return parseInt(child.split('\n')[0], 10)
     } catch { /* none */ }
     return null
@@ -149,6 +156,11 @@ export function decideHasPluginAlive(ctx: PluginAliveContext): boolean {
     arr.push(pid)
     childrenOf.set(ppid, arr)
   }
+
+  const rootCmd = cmdOf.get(claudePid) || ''
+  // Codex and Antigravity do not run Claude Code's native --channels poller plugin;
+  // returning false lets channel-coordinator enter BACKFILLING and deliver Telegram inbound.
+  if (/(?:^|\/)(?:codex|agy)(?:\s|$)/.test(rootCmd)) return false
 
   const stack = [claudePid]
   const seen = new Set<number>()
@@ -317,13 +329,19 @@ function livenessFromSnapshot(
 
 export async function getClaudePidForSessionAsync(session: string): Promise<number | null> {
   try {
-    const out = (await execFileAsync(TMUX, ['list-panes', '-t', exactTmuxTarget(session), '-F', '#{pane_pid}'], { timeout: 3000, encoding: 'utf-8' })).stdout
+    const out = (await execFileAsync(tmuxBin(), ['list-panes', '-t', exactTmuxTarget(session), '-F', '#{pane_pid}'], { timeout: 3000, encoding: 'utf-8' })).stdout
     const panePid = parseInt(out.trim().split('\n')[0], 10)
     if (!panePid) return null
     const cmd = (await execFileAsync('/bin/ps', ['-p', String(panePid), '-o', 'comm='], { timeout: 3000, encoding: 'utf-8' })).stdout.trim()
-    if (cmd === 'claude' || cmd.endsWith('/claude')) return panePid
+    if (cmd === 'claude' || cmd.endsWith('/claude') || cmd === 'codex' || cmd.endsWith('/codex') || cmd === 'agy' || cmd.endsWith('/agy')) return panePid
+    for (const bin of ['claude', 'codex', 'agy']) {
+      try {
+        const child = (await execFileAsync('/usr/bin/pgrep', ['-P', String(panePid), '-x', bin], { timeout: 3000, encoding: 'utf-8' })).stdout.trim()
+        if (child) return parseInt(child.split('\n')[0], 10)
+      } catch { /* none */ }
+    }
     try {
-      const child = (await execFileAsync('/usr/bin/pgrep', ['-P', String(panePid), '-x', 'claude'], { timeout: 3000, encoding: 'utf-8' })).stdout.trim()
+      const child = (await execFileAsync('/usr/bin/pgrep', ['-P', String(panePid), '-f', '(?:^|/)(?:claude|codex|agy)(?:\\s|$)'], { timeout: 3000, encoding: 'utf-8' })).stdout.trim()
       if (child) return parseInt(child.split('\n')[0], 10)
     } catch { /* none */ }
     return null
@@ -434,6 +452,8 @@ export interface NativeStateFacts {
   pluginAlive: boolean
   keepaliveAgeMs: number | null
   msSinceLastRespawn: number | null
+  /** False when the main orchestrator runs on a CLI without native --channels plugins (e.g. codex, agy) or provider gromzo. */
+  nativePluginSupported?: boolean
 }
 
 // PURE decision: is the native channel currently NOT consuming inbound (so the
@@ -441,12 +461,15 @@ export interface NativeStateFacts {
 // native own inbound + its typing indicator), because a false "down" only
 // causes the coordinator to attempt a poll that 409-yields if native is in fact
 // alive. Layers:
+//   - non-native CLI (codex / agy): never runs a native plugin -> down at once
+//     (do not stall for STARTUP_GRACE_MS on every restart).
 //   - startup grace: within STARTUP_GRACE_MS of a respawn the plugin is still
 //     coming up; never declare down.
 //   - process gone: no claude pid, or no plugin grandchild -> down.
 //   - wedged TUI: process alive BUT keepalive stale past KEEPALIVE_STALE_MS ->
 //     the scheduled keepalive can't run, so the TUI is stuck (not just quiet).
 export function decideNativeChannelDown(f: NativeStateFacts): boolean {
+  if (f.nativePluginSupported === false) return true
   if (f.msSinceLastRespawn != null && f.msSinceLastRespawn < STARTUP_GRACE_MS) return false
   if (f.claudePid == null) return true
   if (!f.pluginAlive) return true
@@ -457,6 +480,16 @@ export function decideNativeChannelDown(f: NativeStateFacts): boolean {
 // Side-effecting: gather the live facts for the main channels session and apply
 // the pure decision.
 export function probeNativeChannelDown(session: string, provider: ChannelProviderType, agentName?: string): boolean {
+  const nativePluginSupported = !(!agentName && (provider === 'gromzo' || resolveConfiguredMainCliType(PROJECT_ROOT) !== 'claude'))
+  if (!nativePluginSupported) {
+    return decideNativeChannelDown({
+      claudePid: null,
+      pluginAlive: false,
+      keepaliveAgeMs: null,
+      msSinceLastRespawn: null,
+      nativePluginSupported: false,
+    })
+  }
   const now = Date.now()
   const claudePid = getClaudePidForSession(session)
   const pluginAlive = claudePid != null ? hasChannelPluginAlive(claudePid, provider, agentName) : false

@@ -1,3 +1,4 @@
+import { mayActAsOwner, refuseOwner } from './auth.js'
 import { existsSync, unlinkSync, copyFileSync, writeFileSync } from 'node:fs'
 import { join, extname } from 'node:path'
 import {
@@ -7,22 +8,25 @@ import {
 } from '../../config.js'
 import { getEffectiveSettingValue } from '../../settings-store.js'
 import { readMarveenTelegramConfig, readMarveenDiscordConfig, readMarveenSlackConfig, readMarveenGooglechatConfig, readMarveenTeamsConfig, sendMarveenAvatarChange } from '../telegram.js'
-import { hardRestartMarveenChannels } from '../channel-monitor.js'
+import { readConfiguredMainModel, hardRestartMarveenChannels } from '../channel-monitor.js'
 import { mainChannelUnconfigured } from '../main-channel-configured.js'
 import { gateManualRestart, MANUAL_RESTART_FORCE_HINT, wantsForceRestart } from '../manual-restart-gate.js'
 import { scheduleMainRestartWake, wantsMainRestartWake } from '../restart-wake.js'
 import { readFileOr } from '../agent-config.js'
 import { nicknameFor } from '../team-nicknames.js'
 import { parseMultipart } from '../multipart.js'
-import { readBody, json, serveFile } from '../http-helpers.js'
+import { readBody, json, jsonMaybeGzip, serveFile } from '../http-helpers.js'
 import { serveContainedFile } from '../safe-file.js'
 import { MAIN_CHANNELS_SESSION } from '../main-agent.js'
-import { readActiveModelFromProjectDir, readContextTokensFromProjectDir } from '../active-model.js'
+import { readActiveModelFromProjectDir, readAltCliActiveModel, readContextTokensFromProjectDir } from '../active-model.js'
 import { readAutoRestartConfig } from '../auto-restart-store.js'
 import { configDirFor } from '../main-transcript-root.js'
 import type { RouteContext } from './types.js'
 import { logger } from '../../logger.js'
 import { reportNonColourSetting } from '../../css-color.js'
+import { getCliTypeForModel, detectAvailableClis, prepareWorkspaceForCli, readInstructionFile } from '../../cli-detector.js'
+import { isValidModelId } from '../../model-id.js'
+import { updateEnvFile } from '../../env.js'
 
 // A colour setting as served to the dashboard; one that is not a CSS colour
 // is logged (once per value) -- the dashboard shows its default for it.
@@ -31,12 +35,18 @@ function colourSetting(key: string): unknown {
 }
 
 function getActiveMarveenModel(): string {
+  const configured = readConfiguredMainModel(PROJECT_ROOT)
+  const configuredCli = getCliTypeForModel(configured)
+  if (configuredCli !== 'claude') {
+    return readAltCliActiveModel(PROJECT_ROOT) ?? configured
+  }
   // configDirFor, not the host default: when the channels session runs on its
   // own CLAUDE_CONFIG_DIR, the default root holds a pre-migration transcript
   // that still parses, so the card would show a model the session stopped
   // using. Display, not a decision -- but a wrong number here is what makes
   // someone trust the wrong root elsewhere.
-  return readActiveModelFromProjectDir(PROJECT_ROOT, undefined, configDirFor(MAIN_AGENT_ID)) ?? 'unknown'
+  const claudeActive = readActiveModelFromProjectDir(PROJECT_ROOT, undefined, configDirFor(MAIN_AGENT_ID))
+  return claudeActive ?? readAltCliActiveModel(PROJECT_ROOT) ?? configured ?? 'unknown'
 }
 
 // Pure identity-core of the /api/marveen payload: the brand-relevant fields the
@@ -75,7 +85,7 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
   const { req, res, path, method } = ctx
 
   if (path === '/api/marveen' && method === 'GET') {
-    const claudeMd = readFileOr(join(PROJECT_ROOT, 'CLAUDE.md'), '')
+    const claudeMd = readInstructionFile(PROJECT_ROOT, '')
     const soulMd = readFileOr(join(PROJECT_ROOT, 'SOUL.md'), '')
     const mcpJson = readFileOr(join(PROJECT_ROOT, '.mcp.json'), '')
     const soulSection = claudeMd.match(/## Személyiség\n\n([\s\S]*?)(?=\n## )/)?.[1]?.trim()
@@ -95,7 +105,8 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
     // legacy backend), `agentId` = canonical MAIN_AGENT_ID so the dashboard can
     // hit /api/agents/<id>/skills for the main agent.
     const idCore = buildMarveenIdentityCore(currentBotName(), currentBrandName(), MAIN_AGENT_ID)
-    json(res, {
+    const activeModel = getActiveMarveenModel()
+    jsonMaybeGzip(req, res, {
       ...idCore,
       // Configured owner display name (OWNER_NAME). The dashboard chat view uses
       // this to pin/label the owner's own message thread instead of a hardcoded
@@ -104,7 +115,8 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
       // Character nickname (store/team-nicknames.json), same field as on /api/agents.
       nickname: nicknameFor(currentBotName()),
       description,
-      model: getActiveMarveenModel(),
+      model: activeModel,
+      cliType: getCliTypeForModel(activeModel),
       tmuxSession: MAIN_CHANNELS_SESSION,
       running: true,
       // Auto-restart applies to the main channels session too; key it by the
@@ -174,6 +186,37 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
   // remote identity rewrite of the live agent.
   if (path === '/api/marveen' && method === 'PUT') {
     json(res, { ok: true, readonly: true })
+    return true
+  }
+
+  if (path === '/api/marveen/model' && method === 'PUT') {
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Changing the main agent model requires an owner session.')
+      return true
+    }
+    let parsed: { model?: unknown } = {}
+    try {
+      parsed = JSON.parse((await readBody(req)).toString('utf-8') || '{}') as { model?: unknown }
+    } catch {
+      json(res, { error: 'Invalid JSON body' }, 400)
+      return true
+    }
+    const nextModel = typeof parsed.model === 'string' ? parsed.model.trim() : ''
+    if (!nextModel || !isValidModelId(nextModel)) {
+      json(res, { error: 'Invalid model ID' }, 400)
+      return true
+    }
+    const cliType = getCliTypeForModel(nextModel)
+    const tools = detectAvailableClis()
+    const toolInfo = tools[cliType]
+    if (toolInfo && !toolInfo.available) {
+      json(res, { error: `${cliType} CLI is not installed on this host` }, 400)
+      return true
+    }
+    updateEnvFile({ MAIN_AGENT_MODEL: nextModel })
+    prepareWorkspaceForCli(PROJECT_ROOT, cliType)
+    const restartRes = await hardRestartMarveenChannels()
+    json(res, { ok: true, model: nextModel, cliType, restarting: restartRes.ok, ...(restartRes.ok ? {} : { restartError: restartRes.error }) })
     return true
   }
 

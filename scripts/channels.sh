@@ -85,7 +85,14 @@ if [ -f "$INSTALL_DIR/.env" ]; then
   # writes its model choice there carries a permanent local diff, which blocks
   # the update preflight's clean-tree check and silently reverts to the
   # repository's value on the next update. .env is per-install and gitignored.
-  MAIN_AGENT_MODEL="$(grep -E '^MAIN_AGENT_MODEL=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2-)"
+  MAIN_AGENT_MODEL="$(grep -E '^MAIN_AGENT_MODEL=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
+  # Multi-CLI provider API keys & base URLs: forward from .env so systemd/launchd
+  # sessions running Codex / Antigravity / custom endpoints receive their auth.
+  for _env_k in GEMINI_API_KEY GOOGLE_API_KEY GEMINI_API_BASE OPENAI_API_KEY OPENAI_BASE_URL; do
+    _env_v="$(grep -E "^${_env_k}=" "$INSTALL_DIR/.env" | tail -1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
+    [ -n "$_env_v" ] && export "${_env_k}=${_env_v}"
+  done
+  unset _env_k _env_v
   # Claude Code auth: pass API key or OAuth token so the tmux-spawned
   # claude process can authenticate. These are safe to export -- unlike
   # TELEGRAM_BOT_TOKEN they don't cause cross-session conflicts.
@@ -208,6 +215,74 @@ resolve_main_model() {
     return 0
   fi
   printf '%s' "$_m"
+}
+
+resolve_main_cli_type() {
+  local _m="${1:-}" _cli=""
+  if [ -n "$_m" ] && command -v node >/dev/null 2>&1 && [ -f "$INSTALL_DIR/dist/cli-detector.js" ]; then
+    _cli="$(node -e "import(process.argv[1]).then(m=>process.stdout.write(m.getCliTypeForModel(process.argv[2])))" "$INSTALL_DIR/dist/cli-detector.js" "$_m" 2>/dev/null || true)"
+  fi
+  case "$_cli" in
+    claude|codex|agy) printf '%s' "$_cli"; return 0 ;;
+  esac
+  case "$_m" in
+    codex:*|openai:*|gpt-*|o1|o1-*|o3|o3-*|o4|o4-*|codex-*) printf 'codex' ;;
+    agy:*|antigravity:*|gemini-*|agy-*|*-low|*-medium|*-high|*-xhigh) printf 'agy' ;;
+    *) printf 'claude' ;;
+  esac
+}
+
+strip_cli_model_prefix() {
+  case "${1:-}" in
+    claude:*)      printf '%s' "${1#claude:}" ;;
+    anthropic:*)   printf '%s' "${1#anthropic:}" ;;
+    codex:*)       printf '%s' "${1#codex:}" ;;
+    openai:*)      printf '%s' "${1#openai:}" ;;
+    agy:*)         printf '%s' "${1#agy:}" ;;
+    antigravity:*) printf '%s' "${1#antigravity:}" ;;
+    *)             printf '%s' "${1:-}" ;;
+  esac
+}
+
+resolve_cli_bin() {
+  local _name="$1" _p=""
+  _p="$(command -v "$_name" 2>/dev/null || true)"
+  if [ -z "$_p" ]; then
+    for _cand in "$HOME/.local/bin/$_name" "/opt/homebrew/bin/$_name" "/home/linuxbrew/.linuxbrew/bin/$_name" "/usr/local/bin/$_name" \
+      "$([ "$_name" = "codex" ] && printf '/Applications/ChatGPT.app/Contents/Resources/codex')" \
+      "$([ "$_name" = "agy" ] && printf "$HOME/.antigravity/antigravity/bin/agy")"; do
+      if [ -n "$_cand" ] && [ -x "$_cand" ]; then
+        _p="$_cand"
+        break
+      fi
+    done
+  fi
+  printf '%s' "$_p"
+}
+
+prepare_alt_cli_workspace() {
+  local _dir="$1" _cli="$2" _src=""
+  [ -d "$_dir" ] || return 0
+  if [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ] && [ "$_dir" = "$INSTALL_DIR" ]; then
+    (. "$INSTALL_DIR/scripts/lib/persona-template.sh"; sync_universal_instruction_files "$_dir")
+  fi
+  if [ -f "$_dir/AGENTS.md" ] && [ ! -L "$_dir/AGENTS.md" ]; then
+    _src="$_dir/AGENTS.md"
+  elif [ -f "$_dir/CLAUDE.md" ] && [ ! -L "$_dir/CLAUDE.md" ]; then
+    _src="$_dir/CLAUDE.md"
+  elif [ -e "$INSTALL_DIR/AGENTS.md" ] && [ ! -L "$INSTALL_DIR/AGENTS.md" ]; then
+    _src="$INSTALL_DIR/AGENTS.md"
+  elif [ -e "$INSTALL_DIR/CLAUDE.md" ] && [ ! -L "$INSTALL_DIR/CLAUDE.md" ]; then
+    _src="$INSTALL_DIR/CLAUDE.md"
+  fi
+  if [ -n "$_src" ]; then
+    [ -e "$_dir/AGENTS.md" ] || ln -sf "$_src" "$_dir/AGENTS.md" 2>/dev/null || true
+    [ -e "$_dir/GEMINI.md" ] || ln -sf "$_src" "$_dir/GEMINI.md" 2>/dev/null || true
+    [ -e "$_dir/CLAUDE.md" ] || ln -sf "$_src" "$_dir/CLAUDE.md" 2>/dev/null || true
+  fi
+  if command -v node >/dev/null 2>&1 && [ -f "$INSTALL_DIR/dist/cli-detector.js" ]; then
+    node -e "import(process.argv[1]).then(m=>m.prepareWorkspaceForCli(process.argv[2], process.argv[3]))" "$INSTALL_DIR/dist/cli-detector.js" "$_dir" "$_cli" 2>/dev/null || true
+  fi
 }
 
 _resolve_main_model_raw() {
@@ -1200,14 +1275,24 @@ claude_native_update() {
 marveen_in_docker() {
   [ -f "$INSTALL_DIR/.env" ] && grep -qx 'MARVEEN_DEPLOYMENT=docker' "$INSTALL_DIR/.env"
 }
+MAIN_MODEL="$(resolve_main_model)"
+MAIN_CLI_TYPE="$(resolve_main_cli_type "$MAIN_MODEL")"
+RAW_MAIN_MODEL="$(strip_cli_model_prefix "$MAIN_MODEL")"
+
 if marveen_in_docker; then
-  command -v claude >/dev/null 2>&1 \
-    || echo "$(date '+%F %T') claude MISSING in the container: the image is broken (no self-heal install in Docker mode)" >&2
-  echo "$(date '+%F %T') claude update SKIPPED: Docker mode, the image owns the version" >&2
-elif ! command -v claude >/dev/null 2>&1; then
-  if ! claude_relink_native; then
-    claude_install "binary missing -- self-heal"
+  if [ "$MAIN_CLI_TYPE" = "claude" ]; then
+    command -v claude >/dev/null 2>&1 \
+      || echo "$(date '+%F %T') claude MISSING in the container: the image is broken (no self-heal install in Docker mode)" >&2
+    echo "$(date '+%F %T') claude update SKIPPED: Docker mode, the image owns the version" >&2
   fi
+elif ! command -v claude >/dev/null 2>&1; then
+  if [ "${MAIN_CLI_TYPE:-claude}" = "claude" ]; then
+    if ! claude_relink_native; then
+      claude_install "binary missing -- self-heal"
+    fi
+  fi
+elif [ "${MAIN_CLI_TYPE:-claude}" != "claude" ]; then
+  :
 elif claude_is_native; then
   claude_native_behind_npm_note
   if [ "$AVX_LESS" = "0" ] && claude_native_autoupdate_on \
@@ -1224,9 +1309,17 @@ elif [ "$AVX_LESS" = "0" ] && [ -z "$(find "$CLAUDE_UPDATE_STAMP" -mtime -1 2>/d
   DAILY_CLAUDE_CHECK=1
 fi
 
-CLAUDE="$(command -v claude)"
+CLAUDE="$(command -v claude)" || true
+CODEX_BIN="$(resolve_cli_bin codex)"
+AGY_BIN="$(resolve_cli_bin agy)"
 TMUX="$(command -v tmux)"
-[ -z "$CLAUDE" ] && echo "ERROR: claude not found on PATH" >&2 && exit 1
+if [ "${MAIN_CLI_TYPE:-claude}" = "codex" ]; then
+  [ -z "$CODEX_BIN" ] && echo "ERROR: codex not found on PATH" >&2 && exit 1
+elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
+  [ -z "$AGY_BIN" ] && echo "ERROR: agy not found on PATH" >&2 && exit 1
+else
+  [ -z "$CLAUDE" ] && echo "ERROR: claude not found on PATH" >&2 && exit 1
+fi
 [ -z "$TMUX" ]   && echo "ERROR: tmux not found on PATH" >&2 && exit 1
 
 # MCP startup-batch tuning for the MAIN session (2026-06-26).
@@ -1263,11 +1356,19 @@ MCP_BATCH_ENV="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_DIS
 # .claude/settings.json (tracked, shipped with the repo). Without the .env
 # route an install that wants a different model has to edit a tracked file,
 # which then blocks the update preflight and gets reverted by the next update.
-MAIN_MODEL="$(resolve_main_model)"
-MODEL_FLAG=""
 # Single-quote the model id so values like `claude-opus-4-8[1m]` survive the
 # tmux command-string round-trip without the inner shell glob-expanding `[1m]`.
+MODEL_FLAG=""
+CODEX_MODEL_FLAG=""
+AGY_MODEL_FLAG=""
 [ -n "$MAIN_MODEL" ] && MODEL_FLAG="--model $(sh_single_quote "$MAIN_MODEL") "
+if [ "${MAIN_CLI_TYPE:-claude}" = "codex" ]; then
+  [ -n "$RAW_MAIN_MODEL" ] && CODEX_MODEL_FLAG="-m $(sh_single_quote "$RAW_MAIN_MODEL") "
+elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
+  [ -n "$RAW_MAIN_MODEL" ] && AGY_MODEL_FLAG="--model $(sh_single_quote "$RAW_MAIN_MODEL") "
+else
+  [ -n "$RAW_MAIN_MODEL" ] && MODEL_FLAG="--model $(sh_single_quote "$RAW_MAIN_MODEL") "
+fi
 
 # Main-agent config isolation (OPT-IN, default OFF).
 #
@@ -2017,8 +2118,59 @@ esac
 # the server's global environment, so every sub-agent session inherited the
 # MAIN session's channel state dir. The -g -u after the launch cleans a server
 # polluted earlier.
+MAIN_LAUNCH_CMD=""
+if [ "$MAIN_CLI_TYPE" = "codex" ]; then
+  prepare_alt_cli_workspace "$INSTALL_DIR" "codex"
+  _codex_cmd="$(sh_single_quote "$CODEX_BIN")"
+  _codex_dir="${CODEX_BIN%/*}"
+  _codex_path_prefix=""
+  [ -n "$_codex_dir" ] && [ "$_codex_dir" != "$CODEX_BIN" ] && _codex_path_prefix="PATH=$(sh_single_quote "$_codex_dir"):\"\$PATH\" "
+  _alt_env=""
+  for _ek in OPENAI_API_KEY OPENAI_BASE_URL; do
+    eval "_ev=\${${_ek}:-}"
+    [ -n "$_ev" ] && _alt_env="${_alt_env}export ${_ek}=$(sh_single_quote "$_ev") && "
+  done
+  AUTH_PANE_ENV="" STATE_DIR_ENV="" CFG_ENV="" AUTH_POST_ENV="" CUSTOM_PROVIDER_ENV="" GROMZO_ENV="" MODEL_FLAG="" CHANNELS_ARG=""
+  MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_codex_path_prefix}${_codex_cmd} --dangerously-bypass-approvals-and-sandbox ${CODEX_MODEL_FLAG}"
+  unset _codex_cmd _codex_dir _codex_path_prefix _alt_env _ek _ev
+elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
+  prepare_alt_cli_workspace "$INSTALL_DIR" "agy"
+  _agy_dir="${AGY_BIN%/*}"
+  _agy_path_prefix=""
+  [ -n "$_agy_dir" ] && [ "$_agy_dir" != "$AGY_BIN" ] && _agy_path_prefix="PATH=$(sh_single_quote "$_agy_dir"):\"\$PATH\" "
+  _alt_env=""
+  for _ek in GEMINI_API_KEY GOOGLE_API_KEY GEMINI_API_BASE; do
+    eval "_ev=\${${_ek}:-}"
+    [ -n "$_ev" ] && _alt_env="${_alt_env}export ${_ek}=$(sh_single_quote "$_ev") && "
+  done
+  AUTH_PANE_ENV="" STATE_DIR_ENV="" CFG_ENV="" AUTH_POST_ENV="" CUSTOM_PROVIDER_ENV="" GROMZO_ENV="" MODEL_FLAG="" CHANNELS_ARG=""
+  MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_agy_path_prefix}$(sh_single_quote "$AGY_BIN") --dangerously-skip-permissions ${AGY_MODEL_FLAG}"
+  unset _agy_dir _agy_path_prefix _alt_env _ek _ev
+else
+  MAIN_ALT_LAUNCH_CMD=""
+fi
+
+# Ensure channel-coordinator is active for non-Claude orchestrators (Codex / Antigravity)
+# that have no native `--channels` poller and depend on coordinator backfill + MCP telegram_reply.
+if [ "${MAIN_CLI_TYPE:-claude}" != "claude" ] && [ "$CHANNEL_PROVIDER" = "telegram" ] && [ "${CHANNEL_UNCONFIGURED:-0}" != "1" ] && [ -f "$INSTALL_DIR/dist/channel-coordinator.js" ]; then
+  if ! pgrep -f "channel-coordinator\.js" >/dev/null 2>&1; then
+    _svc_id="marveen"
+    [ -f "$INSTALL_DIR/.env" ] && _svc_val="$(grep -E '^SERVICE_ID=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2- | tr -d "\"' \r")" && [ -n "$_svc_val" ] && _svc_id="$_svc_val"
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user cat "${_svc_id}-channel-coordinator.service" >/dev/null 2>&1; then
+      systemctl --user enable --now "${_svc_id}-channel-coordinator.service" >/dev/null 2>&1 || true
+    elif [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl cat "${_svc_id}-channel-coordinator.service" >/dev/null 2>&1; then
+      systemctl start "${_svc_id}-channel-coordinator.service" >/dev/null 2>&1 || true
+    elif [ "$(uname -s 2>/dev/null)" != "Darwin" ]; then
+      _cc_node="$(command -v node 2>/dev/null || true)"
+      [ -n "$_cc_node" ] && nohup "$_cc_node" "$INSTALL_DIR/dist/channel-coordinator.js" >>"$INSTALL_DIR/store/channel-coordinator.log" 2>>"$INSTALL_DIR/store/channel-coordinator.error.log" 9>&- </dev/null &
+      unset _cc_node
+    fi
+    unset _svc_id _svc_val
+  fi
+fi
+
 env -u "$STATE_ENV_VAR" $_AKM_ENV_UNSET $TMUX new-session -d -s "$SESSION" -c "$INSTALL_DIR" \
-  "${AUTH_PANE_ENV}${STATE_DIR_ENV}${MCP_BATCH_ENV}${CFG_ENV}${AUTH_POST_ENV}${CUSTOM_PROVIDER_ENV}${GROMZO_ENV}$CLAUDE --dangerously-skip-permissions${EXTRA_SETTINGS_FLAG} ${MODEL_FLAG}${CHANNELS_ARG}"
+  "${AUTH_PANE_ENV}${STATE_DIR_ENV}${MCP_BATCH_ENV}${CFG_ENV}${AUTH_POST_ENV}${CUSTOM_PROVIDER_ENV}${GROMZO_ENV}${MAIN_ALT_LAUNCH_CMD:-$CLAUDE --dangerously-skip-permissions${EXTRA_SETTINGS_FLAG} }${MODEL_FLAG}${CHANNELS_ARG}"
 # The server certainly exists now: see CHANNELSAUTHRACE923 above.
 _tmux_set_auth_globals
 # remain-on-exit: without this, if the pane's claude process dies for ANY
@@ -2093,6 +2245,10 @@ _eperm_restarted=0
 _boot_guard_s="${CHANNELS_BOOT_GUARD_S:-90}"
 case "$_boot_guard_s" in ''|*[!0-9]*|0) _boot_guard_s=90 ;; esac
 i=0
+if [ "${MAIN_CLI_TYPE:-claude}" != "claude" ]; then
+  sleep 2
+  i="$_boot_guard_s"
+fi
 while [ "$i" -lt "$_boot_guard_s" ]; do
   i=$((i + 1))
   sleep 1
@@ -2118,9 +2274,16 @@ while [ "$i" -lt "$_boot_guard_s" ]; do
         # files cannot bring them back. Restoring them needs a separate, more
         # invasive change (a stable fallback dir + a seeded ~/.claude.json project
         # entry); see the PR description / card 7EB18437.
-        [ -e "$INSTALL_DIR/CLAUDE.md" ] && ln -sf "$INSTALL_DIR/CLAUDE.md" "$_CHANNELS_STARTDIR/CLAUDE.md" 2>/dev/null || true
+        if [ -e "$INSTALL_DIR/AGENTS.md" ]; then
+          ln -sf "$INSTALL_DIR/AGENTS.md" "$_CHANNELS_STARTDIR/AGENTS.md" 2>/dev/null || true
+          ln -sf "$INSTALL_DIR/AGENTS.md" "$_CHANNELS_STARTDIR/GEMINI.md" 2>/dev/null || true
+          ln -sf "$INSTALL_DIR/AGENTS.md" "$_CHANNELS_STARTDIR/CLAUDE.md" 2>/dev/null || true
+        elif [ -e "$INSTALL_DIR/CLAUDE.md" ]; then
+          ln -sf "$INSTALL_DIR/CLAUDE.md" "$_CHANNELS_STARTDIR/CLAUDE.md" 2>/dev/null || true
+        fi
+        [ "${MAIN_CLI_TYPE:-claude}" = "claude" ] || prepare_alt_cli_workspace "$_CHANNELS_STARTDIR" "$MAIN_CLI_TYPE"
         env -u "$STATE_ENV_VAR" $_AKM_ENV_UNSET $TMUX new-session -d -s "$SESSION" -c "$_CHANNELS_STARTDIR" \
-          "${AUTH_PANE_ENV}${STATE_DIR_ENV}${MCP_BATCH_ENV}${CFG_ENV}${AUTH_POST_ENV}${CUSTOM_PROVIDER_ENV}${GROMZO_ENV}$CLAUDE --dangerously-skip-permissions${EXTRA_SETTINGS_FLAG} ${MODEL_FLAG}${CHANNELS_ARG}"
+          "${AUTH_PANE_ENV}${STATE_DIR_ENV}${MCP_BATCH_ENV}${CFG_ENV}${AUTH_POST_ENV}${CUSTOM_PROVIDER_ENV}${GROMZO_ENV}${MAIN_ALT_LAUNCH_CMD:-$CLAUDE --dangerously-skip-permissions${EXTRA_SETTINGS_FLAG} }${MODEL_FLAG}${CHANNELS_ARG}"
         # See the primary new-session above: remain-on-exit keeps the pane
         # (and session) alive if claude dies early, so the scheduled relaunch
         # can always find it. This is the /tmp-fallback launch path, same fix.
@@ -2168,10 +2331,12 @@ sleep 1
 # it was the one place where a name reached the pane unchecked. The session
 # then keeps its default name, and this line says why.
 # shellcheck source=lib/main-rename.sh
+if [ "${MAIN_CLI_TYPE:-claude}" = "claude" ]; then
 if . "$INSTALL_DIR/scripts/lib/main-rename.sh"; then
   main_rename_send "$TMUX" "=$SESSION:" "$_bot_name" || true
 else
   echo "$(date '+%F %T') channels.sh: scripts/lib/main-rename.sh could not be loaded -- boot /rename NOT typed, the session keeps its default name (TYPINGPATHS1114)" >&2
+fi
 fi
 unset _bot_name
 
@@ -2236,11 +2401,20 @@ date +%s > "$INSTALL_DIR/store/.channel-last-respawn"
 # is a Node (tsx) child whose argv names its slack-channel plugin root, and a bun-only check never finds it.
 plugin_child_pid() {
   [ -n "$1" ] || return 0
-  case "$CHANNEL_PROVIDER" in
-    slack) /usr/bin/pgrep -P "$1" -f '/slack-channel/' 2>/dev/null | head -1 ;;
-    *)     /usr/bin/pgrep -P "$1" bun 2>/dev/null | head -1 ;;
-  esac
+  local _pids _p _hit
+  _pids="$1 $(/usr/bin/pgrep -P "$1" 2>/dev/null || true)"
+  for _p in $_pids; do
+    case "$CHANNEL_PROVIDER" in
+      slack) _hit="$(/usr/bin/pgrep -P "$_p" -f '/slack-channel/' 2>/dev/null | head -1)" ;;
+      *)     _hit="$(/usr/bin/pgrep -P "$_p" bun 2>/dev/null | head -1)" ;;
+    esac
+    if [ -n "$_hit" ]; then
+      printf '%s\n' "$_hit"
+      return 0
+    fi
+  done
 }
+if [ "$MAIN_CLI_TYPE" = "claude" ]; then
 (
   # GROMZONOPROVIDER1108: the Gromzo plugin runs on Node and is never in a "failed" /mcp row this unlock handles.
   [ "$CHANNEL_PROVIDER" = "gromzo" ] && exit 0
@@ -2372,6 +2546,7 @@ plugin_child_pid() {
     fi
   fi
 ) &
+fi
 
 # Bot menu setup (Telegram only; Slack uses App Manifest)
 if [ "$CHANNEL_PROVIDER" = "telegram" ]; then
@@ -2575,7 +2750,7 @@ respawn_log() {
 # amugy is kileptet ha a session eltunik). A ${SESSION}-hoz tartozo claude
 # process pid-je -- ugyanaz a lekerdezes mint a post-init unlock Check 1-e
 # feljebb.
-_watchdog_claude_pid="$($TMUX list-panes -t "=$SESSION:" -F '#{pane_pid}' 2>/dev/null | head -1)"
+_watchdog_claude_pid="$({ _p="$($TMUX list-panes -t "=$SESSION:" -F '#{pane_pid}' 2>/dev/null | head -1)"; _c=""; for _b in claude codex agy; do [ -n "$_p" ] && _c="$(/usr/bin/pgrep -P "$_p" -x "$_b" 2>/dev/null | head -1)"; [ -n "$_c" ] && break; done; printf '%s' "${_c:-$_p}"; })"
 
 # Várakozás amíg a session él
 while $TMUX has-session -t "=$SESSION:" 2>/dev/null; do
@@ -2598,7 +2773,16 @@ while $TMUX has-session -t "=$SESSION:" 2>/dev/null; do
   # a pane respawn (-k), which gives the pane a NEW pid while this session and loop
   # live on. Re-read it every tick, or our own fresh plugin reads as foreign.
   _pane_pid_now="$($TMUX list-panes -t "=$SESSION:" -F '#{pane_pid}' 2>/dev/null | head -1)"
-  [ -n "$_pane_pid_now" ] && _watchdog_claude_pid="$_pane_pid_now"
+  if [ -n "$_pane_pid_now" ]; then
+    _child_claude_now=""
+    for _b in claude codex agy; do
+      _child_claude_now="$(/usr/bin/pgrep -P "$_pane_pid_now" -x "$_b" 2>/dev/null | head -1)"
+      [ -n "$_child_claude_now" ] && break
+    done
+    [ -n "$_child_claude_now" ] && _pane_pid_now="$_child_claude_now"
+    unset _child_claude_now
+    [ -n "$_pane_pid_now" ] && _watchdog_claude_pid="$_pane_pid_now"
+  fi
   unset _pane_pid_now
   # GROMZONOPROVIDER1108: a gromzo-pending session is not a plugin that failed to start: no never-started budget,
   # a readiness poll every 60 s, and one restart when the main agent can take its Gromzo channel.
@@ -2706,6 +2890,9 @@ while $TMUX has-session -t "=$SESSION:" 2>/dev/null; do
     if [ -n "$_watchdog_claude_pid" ] && /usr/bin/pgrep -P "$_watchdog_claude_pid" bun >/dev/null 2>&1; then
       _plugin_alive=true
     fi
+  fi
+  if [ "$MAIN_CLI_TYPE" != "claude" ] && ! pane_dead_detected "$SESSION"; then
+    _plugin_alive=true
   fi
 
   if [ "$_plugin_alive" = "true" ]; then

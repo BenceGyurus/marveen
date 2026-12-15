@@ -18,7 +18,8 @@ import { promisify } from 'node:util'
 import { PROJECT_ROOT, STORE_DIR, MAIN_AGENT_ID, APP_TZ } from '../config.js'
 import { readEnvFile } from '../env.js'
 import { getDb, getDbFileSizeMb } from '../db.js'
-import { resolveFromPath } from '../platform.js'
+import { resolveFromPath, tryResolveFromPath } from '../platform.js'
+import { resolveCliBinary } from '../cli-detector.js'
 import {
   projectsDirFor,
   readActiveModelFromProjectDir,
@@ -778,6 +779,30 @@ export function liveBlockSpecs(now = Date.now(), channel: StatusChannel = 'teleg
           collect: async () => {
             const { stdout } = await execFileAsync(resolveFromPath('claude'), ['--version'], { timeout: 10_000 })
             return claudeVersionMeasure(stdout.trim().split('\n')[0] ?? '')
+          },
+        },
+        {
+          label: 'CLI verziók', source: 'claude / codex / agy --version',
+          collect: async () => {
+            const entries: Array<[string, string | null]> = [
+              ['Claude', tryResolveFromPath('claude')],
+              ['Codex', resolveCliBinary('codex')],
+              ['Antigravity', resolveCliBinary('agy')],
+            ]
+            const results = await Promise.all(entries.map(async ([name, bin]): Promise<string | null> => {
+              if (!bin) return null
+              try {
+                const probe = execFileAsync(bin, ['--version'], { timeout: 10_000 })
+                probe.child.stdin?.end()
+                const { stdout } = await probe
+                const ver = stdout.trim().split('\n')[0] || 'telepítve'
+                return `${name}: ${ver}`
+              } catch {
+                return `${name}: telepítve`
+              }
+            }))
+            const found = results.filter((r): r is string => r !== null)
+            return found.length ? found.join(' · ') : 'nincs CLI telepítve'
           },
         },
         {

@@ -9,7 +9,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process'
 import { brokerExecFile, brokerExecFileSync, isReadOnlyTmuxChain, spawnBrokerActive } from './spawn-broker.js'
 import { randomBytes } from 'node:crypto'
 import { AGENT_LOCAL_BASE_URL } from '../config.js'
-import { makeLazyBinResolver } from '../platform.js'
+import { makeLazyBinResolver, tryResolveFromPath } from '../platform.js'
 import { logger } from '../logger.js'
 import {
   paneLooksIdle,
@@ -96,6 +96,7 @@ import { connectorsHuTokenLaunchEnv } from './connectors-hu-token-env.js'
 import { decideStateObserver, stateObserverLaunchEnv } from './state-observer.js'
 import { launchableInstallDefault } from './default-model-guard.js'
 import { getClaudePidForSession, probeChannelPluginLiveness } from '../channel-coordinator/liveness.js'
+import { findAltCliTranscriptForWorkingDir } from './active-model.js'
 import { CHANNEL_PROVIDER, MAIN_AGENT_ID, STORE_DIR, PROJECT_ROOT, SUBAGENT_INBOX_TEE, FLEET_PYTHON_VENV } from '../config.js'
 import { fleetVenvBin } from '../fleet-venv.js'
 
@@ -134,6 +135,9 @@ import { notifyChannel, alertIsRedirected } from '../notify.js'
 // first use; see makeLazyBinResolver.
 const tmuxBin = makeLazyBinResolver('tmux')
 const claudeBin = makeLazyBinResolver('claude')
+const codexBin = makeLazyBinResolver('codex')
+const agyBin = makeLazyBinResolver('agy')
+import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, prepareWorkspaceForCli, resolveCliBinary, type CliType } from '../cli-detector.js'
 
 /** AGENT_DISALLOWED_TOOLS as a launch flag (leading space), or '' when none is set. */
 export function disallowedToolsFlag(): string {
@@ -2626,13 +2630,17 @@ function startRemoteAgentProcess(
 
   const session = agentSessionName(name)
 
-  // Pre-flight: claude must be on PATH on the laptop, else the session starts
+  const model = readAgentModel(name)
+  const remoteCli = getCliTypeForModel(model)
+  const remoteBin = remoteCli === 'codex' ? 'codex' : remoteCli === 'agy' ? 'agy' : 'claude'
+
+  // Pre-flight: configured CLI must be on PATH on the remote host, else the session starts
   // and instantly dies with a silent "command not found".
   try {
-    const probe = buildSshExec(host, 'which claude')
+    const probe = buildSshExec(host, `which ${remoteBin}`)
     execFileSync(probe.file, probe.args, { timeout: 8000, stdio: 'ignore' })
   } catch {
-    return { ok: false, error: `claude not found on PATH on '${host}' (or host unreachable)` }
+    return { ok: false, error: `${remoteBin} not found on PATH on '${host}' (or host unreachable)` }
   }
 
   // --continue only when the remote session dir already exists. workdir is an
@@ -2651,7 +2659,6 @@ function startRemoteAgentProcess(
     logger.info({ name, host }, 'remote agent opted out of --continue (agent-config.json "continue": false), launching fresh')
   }
 
-  const model = readAgentModel(name)
   const cmd = buildRemoteLaunchCommand({ workdir, model, continue: hasPriorSession })
 
   try {
@@ -3138,16 +3145,22 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
   // existing installs is byte-identical.
   if (readAgentMemoryIsolation(name)) provisionMemoryBoundaryDir(dir)
 
-  // Linux shared-credentials race guard (opt-in, default OFF; no-op on macOS
-  // and without the flag). Runs before launch so a valid setup-token retires
-  // the rotating ~/.claude/.credentials.json; idempotent, so calling it per
-  // start also self-heals if Claude Code recreates the file on a refresh.
-  renameSharedCredentialsIfSafe(claudeBin())
+  const preCliType: CliType = readAgentCustomProvider(name)
+    ? 'claude'
+    : getCliTypeForModel(readAgentModel(name))
+  if (preCliType === 'claude') {
+    // Linux shared-credentials race guard (opt-in, default OFF; no-op on macOS
+    // and without the flag). Runs before launch so a valid setup-token retires
+    // the rotating ~/.claude/.credentials.json; idempotent, so calling it per
+    // start also self-heals if Claude Code recreates the file on a refresh.
+    const resolvedClaude = tryResolveFromPath('claude')
+    if (resolvedClaude) renameSharedCredentialsIfSafe(resolvedClaude)
 
-  // Shared-root agents park on the first-run "Select login method" picker when
-  // ~/.claude.json lost hasCompletedOnboarding (2026-07-15 bootcamp incident);
-  // idempotent re-seed before every launch.
-  ensureSharedClaudeOnboarded()
+    // Shared-root agents park on the first-run "Select login method" picker when
+    // ~/.claude.json lost hasCompletedOnboarding (2026-07-15 bootcamp incident);
+    // idempotent re-seed before every launch.
+    ensureSharedClaudeOnboarded()
+  }
 
 
   if (isAgentRunning(name)) return { ok: false, error: 'Agent is already running' }
@@ -3284,8 +3297,12 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // Skip this resolution entirely for custom providers -- their model ids go
     // verbatim to the custom endpoint and have no openrouter-auto semantics.
     const model = isCustom ? rawModel : resolveOpenRouterModel(rawModel)
+    const cliType = isCustom ? 'claude' : getCliTypeForModel(model)
+    const cleanModel = stripCliModelPrefix(model)
+    const claudeModelArg = model.startsWith('claude:') ? (cleanModel || model) : model
+    prepareWorkspaceForCli(dir, cliType)
     const authMode = readAgentAuthMode(name)
-    const isClaude = !isCustom && model.startsWith('claude-')
+    const isClaude = !isCustom && cliType === 'claude' && claudeModelArg.startsWith('claude-')
     // 2fb86ef2 backstop: the decision above already refused a custom-provider or
     // non-Claude agent with its own token. Re-checked on the launcher's own
     // isClaude, so a drift between the two predicates refuses instead of
@@ -3324,6 +3341,7 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
         const ertek = (getSecret(id) ?? '').trim()
         return ertek ? launchSecretRef(`${name}.${id}`, ertek) : null
       }, customProviderDef, isCustom ? readAgentCustomProviderContextTokens(name) : null).exportsStr
+      if (cliType !== 'claude' && !isCustom) providerEnv = ''
     } catch (err) {
       // Custom-provider vault key missing (deleted from the vault after the
       // provider was configured). Abort launch with a clear error rather than
@@ -3894,7 +3912,10 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
       : join(homedir(), '.claude', 'projects')
     const encodedProject = encodeClaudeProjectDir(dir)
     // #3086 M1: a session file, not just the folder (an imported file memory creates the folder before any run).
-    const hasPriorSession = projectDirHasSession(join(projectsRoot, encodedProject))
+    const hasPriorSession =
+      cliType === 'claude'
+        ? projectDirHasSession(join(projectsRoot, encodedProject))
+        : findAltCliTranscriptForWorkingDir(dir, undefined, cliType) !== null
     // A config dir other than the last launch's holds another, possibly much older conversation: start fresh.
     // No record yet (first launch with this code) keeps today's decision.
     const launchedProjectsRoot = readAgentProjectsRootLaunched(name)
@@ -4061,14 +4082,41 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // FLEETVENV923: the fleet venv's bin/ goes FIRST so its python3 beats the
     // Homebrew one that carries no packages.
     const venvPathPrefix = fleetVenvPathPrefix()
+    const altEnvKeys = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_BASE', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'] as const
+    const altDotEnv = cliType !== 'claude' ? readEnvFile([...altEnvKeys]) : {}
+    const resolveAltEnvVal = (k: (typeof altEnvKeys)[number]): string => {
+      const val = (altDotEnv[k] ?? process.env[k] ?? '').trim()
+      return val && isSingleLineEnvValue(val) ? val : ''
+    }
+    const altProviderExports = cliType !== 'claude'
+      ? altEnvKeys
+          .map((k) => {
+            const val = resolveAltEnvVal(k)
+            return val ? `export ${k}=${shSingleQuote(val)}` : ''
+          })
+          .filter(Boolean)
+          .join(' && ')
+      : ''
+    const resolvedCodexBin = cliType === 'codex' ? (resolveCliBinary('codex') ?? codexBin()) : ''
+    const resolvedAgyBin = cliType === 'agy' ? (resolveCliBinary('agy') ?? agyBin()) : ''
+    const codexPathPrefix = resolvedCodexBin ? `PATH=${shSingleQuote(dirname(resolvedCodexBin))}:"$PATH" ` : ''
+    const agyPathPrefix = resolvedAgyBin ? `PATH=${shSingleQuote(dirname(resolvedAgyBin))}:"$PATH" ` : ''
+    const altCliCmd = cliType === 'codex'
+      ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${codexPathPrefix}${shSingleQuote(resolvedCodexBin)} ${continueFlag ? 'resume --last ' : ''}${skipFlag ? '--dangerously-bypass-approvals-and-sandbox ' : '--sandbox workspace-write '}${cleanModel ? `-m ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
+      : cliType === 'agy'
+        ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${agyPathPrefix}${shSingleQuote(resolvedAgyBin)} ${continueFlag}${skipFlag}${cleanModel ? `--model ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
+        : ''
     const buildLaunchCmd = (launchCwd: string) => `${umaskPrefix}export PATH="${venvPathPrefix}/opt/homebrew/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH" && ${unsetTokens} && ${stateFence}${autoUpdaterEnv}${byoUnsetEnv}${promptSuggestionEnv}${mcpEnv}${channelSetup}${apiKeyEnv}${claudeConfigEnv}${helperTokenEnvPiece}${agentEgressEnv}${oauthTokenEnv}${providerEnv}${stateObserverEnv}${connectorsHuEnv}${codeModeEnv}cd "${launchCwd}" && ${claudeBin()} ${continueFlag}${skipFlag}--model ${shSingleQuote(model)}${disallowedToolsFlag()} ${channelFlag}${worksourceFlags}${bashSandboxFlag}`.trimEnd()
+    const buildResolvedLaunchCmd = (launchCwd: string) => altCliCmd
+      ? `${umaskPrefix}export PATH="${venvPathPrefix}/opt/homebrew/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH" && ${unsetTokens} && ${stateFence}${autoUpdaterEnv}${byoUnsetEnv}${promptSuggestionEnv}${mcpEnv}${channelSetup}${apiKeyEnv}${claudeConfigEnv}${helperTokenEnvPiece}${agentEgressEnv}${oauthTokenEnv}${providerEnv}${stateObserverEnv}${connectorsHuEnv}${codeModeEnv}cd "${launchCwd}" && ${altCliCmd}`
+      : (claudeModelArg !== model ? buildLaunchCmd(launchCwd).replace(`--model ${shSingleQuote(model)}`, `--model ${shSingleQuote(claudeModelArg)}`) : buildLaunchCmd(launchCwd))
     // The agent's own target: for a per-user agent this is what makes the whole
     // session (and every process inside it) belong to that uid. Passing null here
     // silently started it as the router's user -- measured 2026-08-19: the start
     // reported ok, no session existed under the agent's user, and the first
     // capture-pane failed against the router's empty tmux server.
     const startTarget = agentTmuxTarget(name)
-    runTmux(startTarget, ['new-session', '-d', '-s', session, buildLaunchCmd(dir)], { timeout: 10000 })
+    runTmux(startTarget, ['new-session', '-d', '-s', session, buildResolvedLaunchCmd(dir)], { timeout: 10000 })
     // CODEMODEFLAG1119 (Q1): recorded only once the session started (runTmux throws otherwise), so a failed start
     // never records a mode no session runs in; a failed write only costs one more fresh start.
     if (codeModeSwitched) {
@@ -4101,7 +4149,7 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // SAME verification decides: every plugin -- primary and extras -- must
     // come back, or the agent is relaunched fresh. The extras are probed in the
     // resumed claude's own process tree only (extra-channel-liveness.ts).
-    if (continueFlag && hasAnyChannel && name !== MAIN_AGENT_ID) {
+    if (cliType === 'claude' && continueFlag && hasAnyChannel && name !== MAIN_AGENT_ID) {
       void verifyContinueLaunch({
         probe: () => {
           const pid = getClaudePidForSession(session)
@@ -4139,7 +4187,7 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // attaches. Non-blocking setTimeout poller (the dashboard is single-threaded
     // -- a synchronous sleep loop would freeze the whole event loop). Only for
     // channel-having sub-agents; MAIN comes up via channels.sh, not this path.
-    if (hasAnyChannel && name !== MAIN_AGENT_ID) {
+    if (hasAnyChannel && name !== MAIN_AGENT_ID && cliType === 'claude') {
       const epermDeadline = Date.now() + 14_000
       let epermRestarted = false
       const checkEperm = () => {
@@ -4155,7 +4203,7 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
             // (its imports would not load from /tmp, M24); any other agent gets the link as before. 'refused': the
             // package files are missing or the shell is broken; no context-less start, the owner gets a notice.
             if (prepareFallbackClaudeMd(name, dir, fallbackCwd) === 'refused') return
-            runTmux(null, ['new-session', '-d', '-s', session, buildLaunchCmd(fallbackCwd)], { timeout: 10000 })
+            runTmux(null, ['new-session', '-d', '-s', session, buildResolvedLaunchCmd(fallbackCwd)], { timeout: 10000 })
             logger.warn({ name, session, fallbackCwd }, 'Agent --channels EPERM in trusted dir; relaunched from /tmp fallback')
           } catch (err) {
             logger.error({ err, name, session }, 'EPERM /tmp fallback relaunch failed')
@@ -4204,7 +4252,7 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // -- the outbound pre-flight remains the safety net if this misses.
     // Fire-and-forget: scheduleIdentitySetup only schedules delayed timers;
     // startAgentProcess stays synchronous (out of scope, per the conversion rules).
-    void scheduleIdentitySetup(session, readAgentDisplayName(name))
+    void scheduleIdentitySetup(session, readAgentDisplayName(name), null, cliType)
 
     // Colleague auto-unlock (2026-06-22): mirror the main session's
     // post-respawn unlock probe for channel-having sub-agents. After a restart
@@ -4217,7 +4265,7 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // is left untouched) and on an idle pane, so it never disturbs a colleague
     // mid-turn. Channel-less agents (hasChannel false) get no probe; MAIN never
     // takes this path (it comes up via channels.sh) but guard defensively.
-    if (hasChannel && name !== MAIN_AGENT_ID) {
+    if (hasChannel && name !== MAIN_AGENT_ID && cliType === 'claude') {
       schedulePluginUnlockAfterRespawn(session, provider.type)
     }
 
@@ -4852,7 +4900,7 @@ const IDENTITY_LANE_MAX_ATTEMPTS = 5
 // embedded in its own instructions; it did not execute it, but a writer that
 // can inject arbitrary text into another writer's framed message is exactly the
 // defect class #885 closed for deliveries.
-export async function scheduleIdentitySetup(session: string, displayName: string, host: string | null = null): Promise<void> {
+export async function scheduleIdentitySetup(session: string, displayName: string, host: string | null = null, cliType: CliType = 'claude'): Promise<void> {
   setTimeout(() => {
     void (async () => {
       // Startup dialogs first: nothing below may reach the
@@ -4889,6 +4937,7 @@ export async function scheduleIdentitySetup(session: string, displayName: string
       } else {
         logger.info({ session }, 'Identity setup: modal dismissals skipped -- a delivery holds this pane send lane')
       }
+      if (!getCliProvider(cliType).supportsSlashRename) return
       setTimeout(() => {
         void (async () => {
           // The /rename itself: retry-until-free rather than skip. The lane is
@@ -5527,7 +5576,11 @@ export async function sendPromptToSession(
     // #2144: once the wait budget is spent, the attempts count as used up, so a still-parked
     // prompt ends exactly as at the retry limit: decideSubmitFollowup's 'give-up' below.
     const budgetSpent = waitBudgetLeftMs <= 0
-    const action = decideSubmitFollowup(pane, payloadHint, attempt, budgetSpent ? attempt : SUBMIT_RETRY_MAX_ATTEMPTS)
+    const maxRetryAttempts =
+      pane && /(?:Starting MCP servers|tab to queue message)/i.test(pane)
+        ? Math.max(SUBMIT_RETRY_MAX_ATTEMPTS, 12)
+        : SUBMIT_RETRY_MAX_ATTEMPTS
+    const action = decideSubmitFollowup(pane, payloadHint, attempt, budgetSpent ? attempt : maxRetryAttempts)
     if (action === 'done') break
     if (action === 'give-up') {
       if (budgetSpent && attempt < SUBMIT_RETRY_MAX_ATTEMPTS) logger.warn({ session, attempt, waitBudgetMs: PRE_ENTER_WAIT_BUDGET_MS }, 'sendPromptToSession: pre-Enter wait budget spent; no further follow-ups')
@@ -5926,33 +5979,33 @@ export async function isSessionReadyForPrompt(
   // A caller that polls the same session every few seconds (the reconcile's
   // readiness gap) asks for 'debug' so a saturated session does not write a
   // warn line per poll. Every other caller keeps 'warn'.
-  opts: { saturationLog?: 'warn' | 'debug' } = {},
+  opts: { saturationLog?: 'warn' | 'debug'; onBlocked?: (reason: string) => void } = {},
 ): Promise<boolean> {
   const saturationLog = opts.saturationLog ?? 'warn'
-  // Dim-ghost tolerant idle read: CC >=2.1.202 paints a dim placeholder into
-  // the empty input box, which a plain capture reads as parked text. Only when
-  // the plain view says 'typing' do we pay for the second (-e, dim-stripped)
-  // capture to decide whether anything REAL is parked (see
-  // idleConsideringDimGhost / captureParkedInputView).
-  const idleOrGhost = async (plain: string): Promise<boolean> =>
-    idleConsideringDimGhost(plain, detectPaneState(plain) === 'typing' ? await captureParkedInputViewAsync(session, host) : null)
-  const first = await capturePaneAsync(session, host)
-  if (first == null) return false
-  if (saturationRefusesDispatch(first, session)) {
-    logger[saturationLog]({ session }, 'dispatch: refusing prompt — session shows context saturation (100% context)')
+  const checkCapture = async (): Promise<boolean> => {
+    const pane = await capturePaneAsync(session, host)
+    if (pane == null) {
+      opts.onBlocked?.('capture-unavailable')
+      return false
+    }
+    if (saturationRefusesDispatch(pane, session)) {
+      logger[saturationLog]({ session }, 'dispatch: refusing prompt — session shows context saturation (100% context)')
+      opts.onBlocked?.('context-saturated')
+      return false
+    }
+    const state = detectPaneState(pane)
+    // Claude may render an empty input as a dim suggestion. Read the ANSI view
+    // only when the plain capture resembles typed input.
+    if (idleConsideringDimGhost(pane, state === 'typing' ? await captureParkedInputViewAsync(session, host) : null)) return true
+    if (opts.onBlocked) {
+      opts.onBlocked(detectsFirstRunGate(pane) ?? (detectsBlockingMenu(pane) ? 'blocking-menu' : state))
+    }
     return false
   }
-  if (!(await idleOrGhost(first))) return false
 
+  if (!(await checkCapture())) return false
   await delay(PANE_READY_CONFIRM_DELAY_MS)
-
-  const second = await capturePaneAsync(session, host)
-  if (second == null) return false
-  if (saturationRefusesDispatch(second, session)) {
-    logger[saturationLog]({ session }, 'dispatch: refusing prompt — session shows context saturation (100% context)')
-    return false
-  }
-  return idleOrGhost(second)
+  return checkCapture()
 }
 
 // How long to wait between the two parked-input captures when deciding whether

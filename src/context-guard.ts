@@ -315,8 +315,11 @@ const KNOWN_200K_FAMILIES = [/sonnet/, /haiku/, /opus/, /fable/, /mythos/]
 export function contextWindowForModel(model: string | null | undefined): { limit: number; known: boolean } {
   const known = (limit: number) => ({ limit, known: true })
   if (typeof model !== 'string') return { limit: 200_000, known: false }
-  const m = model.toLowerCase()
+  const m = model.toLowerCase().replace(/^(?:claude|codex|agy):/, '')
   if (m.includes('[1m]')) return known(1_000_000)
+  if (/^(?:google\/)?gemini-/.test(m)) return known(1_000_000)
+  if (/^(?:openai\/)?gpt-4\.1/.test(m)) return known(1_000_000)
+  if (/^(?:openai\/)?gpt-5/.test(m)) return known(400_000)
   // Fable 5.2 has no line of its own: Claude Code 2.1.341 reports contextWindow 1000000 for the bare id
   // claude-fable-5-2 (claude -p, modelUsage, measured 2026-12-12), so the 1M family rule below applies. The 200k
   // line it replaces (FABLE52SELECTOR1109) was measured on 2.1.319, which did not know the id yet. On an older CLI that

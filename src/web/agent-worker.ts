@@ -2,10 +2,11 @@ import { tmuxStderr } from './tmux-stderr.js'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, lstatSync, symlinkSync, realpathSync, renameSync } from 'node:fs'
 import { writeMcpJsonFile } from './atomic-write.js'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { createHash } from 'node:crypto'
-import { resolveFromPath, tryResolveFromPath } from '../platform.js'
+import { makeLazyBinResolver, resolveFromPath, tryResolveFromPath } from '../platform.js'
+import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, resolveCliBinary, stampAgyWorkspaceTrust, stampCodexWorkspaceTrust, syncCliMcpConfig } from '../cli-detector.js'
 import { logger } from '../logger.js'
 import { launchableInstallDefaultSync, launchableDistributionDefaultSync } from './default-model-guard.js'
 import { measureClaudeCliVersionSync } from './claude-cli-version.js'
@@ -54,7 +55,7 @@ import { markFailClosedHandlers } from './hook-fail-closed.js'
 // answer to <reqid>.out and signal with <reqid>.done; runAgent polls the files.
 // =============================================================================
 
-const TMUX = resolveFromPath('tmux')
+const tmuxBin = makeLazyBinResolver('tmux')
 
 // MARVEEN_WORKER_MODEL is an escape hatch (systemd `Environment=`); when set it
 // wins over everything else. Without it the worker inherits the main agent's
@@ -717,6 +718,8 @@ export function promoteWorkerCredentials(workerPath: string, sharedPath: string)
 export function ensureWorkerCwd(ctx: WorkerCtx = ctxSlow, own: WorkerOauthTokenDecision = workerOauthDecision(ctx)): void {
   if (!existsSync(ctx.home)) mkdirSync(ctx.home, { recursive: true })
   if (!existsSync(ctx.scratchDir)) mkdirSync(ctx.scratchDir, { recursive: true })
+  stampAgyWorkspaceTrust(ctx.home)
+  stampCodexWorkspaceTrust(ctx.home)
 
   const mcpPath = join(ctx.home, '.mcp.json')
   if (!existsSync(mcpPath)) writeMcpJsonFile(mcpPath, '{"mcpServers":{}}\n')
@@ -1101,7 +1104,27 @@ export function startWorkerSessionFor(ctx: WorkerCtx): void {
     notifyWorkerModelFallback(decision, Date.now())
   }
 
+  const workerCliType = getCliTypeForModel(workerModel)
+  const cleanWorkerModel = stripCliModelPrefix(workerModel)
+  if (workerCliType === 'codex') {
+    stampCodexWorkspaceTrust(ctx.home)
+    syncCliMcpConfig('codex', workerMcpConfigPath(ctx))
+  } else if (workerCliType === 'agy') {
+    stampAgyWorkspaceTrust(ctx.home)
+    syncCliMcpConfig('agy', workerMcpConfigPath(ctx))
+  }
+
   const claudeLaunchBin = tryResolveFromPath('claude') ?? 'claude'
+  const resolvedCodexBin = resolveCliBinary('codex')
+  const resolvedAgyBin = resolveCliBinary('agy')
+  const codexCmd = shArg(resolvedCodexBin ?? 'codex')
+  const agyCmd = shArg(resolvedAgyBin ?? 'agy')
+  const extraPathDirs = [resolvedCodexBin, resolvedAgyBin]
+    .filter((p): p is string => Boolean(p && p.includes('/')))
+    .map(p => dirname(p))
+  const workerExtraPathPrefix = extraPathDirs.length > 0
+    ? `PATH="${extraPathDirs.map(d => shArg(d)).join(':')}:$PATH" `
+    : ''
   const autoUpdaterEnv = workerAutoUpdaterEnv({
     role: ctx === ctxSlow ? 'slow' : 'fast',
     optIn: WORKER_AUTOUPDATE,
@@ -1124,10 +1147,14 @@ export function startWorkerSessionFor(ctx: WorkerCtx): void {
     `${ROOT_SANDBOX_ENV}; ` +
     customEnvPrefix +
     `cd ${shArg(ctx.home)} && ` +
-    `${shArg(claudeLaunchBin)} --dangerously-skip-permissions --model ${shArg(workerModel)} ` +
-    // WORKERMCPSEND1104 part 2: only the servers in the worker's own MCP config, nothing from any other source.
-    `--strict-mcp-config --mcp-config ${shArg(workerMcpConfigPath(ctx))}`
-  execFileSync(TMUX, ['new-session', '-d', '-s', ctx.session, '-c', ctx.home, 'bash', '-lc', launch], { timeout: 8000 })
+    (workerCliType === 'codex'
+      ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${workerExtraPathPrefix}${codexCmd} --dangerously-bypass-approvals-and-sandbox --no-alt-screen${cleanWorkerModel ? ` -m ${shArg(cleanWorkerModel)}` : ''}`
+      : workerCliType === 'agy'
+        ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${workerExtraPathPrefix}${agyCmd} --dangerously-skip-permissions --mode auto${cleanWorkerModel ? ` --model ${shArg(cleanWorkerModel)}` : ''}`
+        : `${shArg(claudeLaunchBin)} --dangerously-skip-permissions --model ${shArg(workerModel)} ` +
+          // WORKERMCPSEND1104 part 2: only the servers in the worker's own MCP config, nothing from any other source.
+          `--strict-mcp-config --mcp-config ${shArg(workerMcpConfigPath(ctx))}`)
+  execFileSync(tmuxBin(), ['new-session', '-d', '-s', ctx.session, '-c', ctx.home, 'bash', '-lc', launch], { timeout: 8000 })
   logger.info({ session: ctx.session, cwd: ctx.home }, 'agent-worker: launched interactive worker session')
   if (ownToken.kind === 'own') {
     logger.info(
@@ -1141,7 +1168,7 @@ export function startWorkerSessionFor(ctx: WorkerCtx): void {
     { session: ctx.session, model: workerModel, source: decision.source },
     'agent-worker: launch model resolved',
   )
-  logWorkerClaudeVersion(ctx)
+  if (workerCliType === 'claude') logWorkerClaudeVersion(ctx)
 }
 
 /**
@@ -1157,13 +1184,30 @@ export function isWorkerSessionAlive(session: string): boolean {
   return sessionExistsOnHost(null, session)
 }
 
+function workerRequestModel(ctx: WorkerCtx): string {
+  return resolveWorkerModel({
+    override: ctx.modelOverride ?? WORKER_MODEL_OVERRIDE,
+    overrideSource: ctx.modelOverride ? 'env:MARVEEN_WORKER_MODEL_FAST' : 'env:MARVEEN_WORKER_MODEL',
+    customProviderModel: null,
+    configuredDefault: DEFAULT_AGENT_MODEL,
+    defaultIsDistribution: DEFAULT_AGENT_MODEL_IS_DISTRIBUTION,
+    launchableDefault: () => launchableInstallDefaultSync('worker'),
+    launchableFallback: () => launchableDistributionDefaultSync('worker'),
+    installedCli: () => measureClaudeCliVersionSync().version,
+  }).model
+}
+
 /**
- * Pre-start both worker sessions. Called at server startup to amortise boot
+ * Pre-start interactive worker sessions. Called at server startup to amortise boot
  * latency across first requests. Idempotent -- a running session is a no-op.
  */
 export function startWorkerSession(): void {
-  startWorkerSessionFor(ctxSlow)
-  startWorkerSessionFor(ctxFast)
+  if (!workerStartAllowed()) return
+  for (const ctx of workerContexts()) {
+    const cli = getCliTypeForModel(workerRequestModel(ctx))
+    if (cli === 'claude' && !tryResolveFromPath('claude')) continue
+    startWorkerSessionFor(ctx)
+  }
 }
 
 /**
@@ -1216,7 +1260,7 @@ function selfHealWorkerOnce(ctx: WorkerCtx): boolean {
   if (!shouldSelfHeal(cls)) return false
   logger.warn({ cls, session: ctx.session }, 'agent-worker: pane parked on unexpected chrome -- bounded Escape self-heal')
   for (let i = 0; i < WORKER_SELF_HEAL_MAX_ESCAPES; i++) {
-    try { execFileSync(TMUX, ['send-keys', '-t', exactTmuxTarget(ctx.session), 'Escape'], { timeout: 5000 }) } catch { break }
+    try { execFileSync(tmuxBin(), ['send-keys', '-t', exactTmuxTarget(ctx.session), 'Escape'], { timeout: 5000 }) } catch { break }
     try { execFileSync('/bin/sleep', ['0.5'], { timeout: 2000 }) } catch { /* best effort */ }
     const now = classifyWorkerPane(capturePane(ctx.session))
     if (now === 'idle' || now === 'busy') {
@@ -1342,16 +1386,18 @@ function restartWorkerSession(ctx: WorkerCtx): void {
   }
   // TMUXWINDOWATTR920: stderr piped; "not running" is the expected case here,
   // so it is logged at debug with the site instead of copied onto stderr.
-  try { execFileSync(TMUX, ['kill-session', '-t', exactTmuxTarget(ctx.session)], { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }) } catch (err) { logger.debug({ site: 'agent-worker.restart', session: ctx.session, tmux: tmuxStderr(err) }, 'tmux kill-session: not running') }
+  try { execFileSync(tmuxBin(), ['kill-session', '-t', exactTmuxTarget(ctx.session)], { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }) } catch (err) { logger.debug({ site: 'agent-worker.restart', session: ctx.session, tmux: tmuxStderr(err) }, 'tmux kill-session: not running') }
   try { startWorkerSessionFor(ctx) } catch (err) { logger.warn({ err, session: ctx.session }, 'agent-worker: restart failed') }
 }
 
 // Reset context between requests so unrelated one-shots never share/grow context.
 async function clearWorkerContext(ctx: WorkerCtx): Promise<void> {
+  const effectiveModel = ctx.modelOverride ?? WORKER_MODEL_OVERRIDE ?? DEFAULT_AGENT_MODEL
+  if (!getCliProvider(getCliTypeForModel(effectiveModel)).supportsSlashClear) return
   try {
-    execFileSync(TMUX, ['send-keys', '-t', exactTmuxTarget(ctx.session), '-l', '/clear'], { timeout: 5000 })
+    execFileSync(tmuxBin(), ['send-keys', '-t', exactTmuxTarget(ctx.session), '-l', '/clear'], { timeout: 5000 })
     execFileSync('/bin/sleep', ['0.2'], { timeout: 2000 })
-    execFileSync(TMUX, ['send-keys', '-t', exactTmuxTarget(ctx.session), 'Enter'], { timeout: 5000 })
+    execFileSync(tmuxBin(), ['send-keys', '-t', exactTmuxTarget(ctx.session), 'Enter'], { timeout: 5000 })
     // Typed-ahead floor (R1 review corner): see CLEAR_READY_SETTLE_MS. The pane can
     // still show the pre-/clear idle prompt until the TUI reads the Enter, so the
     // first readiness poll runs only after the old fixed-sleep floor has passed.

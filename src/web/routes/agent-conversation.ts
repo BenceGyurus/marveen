@@ -2,7 +2,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { json } from '../http-helpers.js'
 import { agentDir } from '../agent-config.js'
-import { projectsDirFor } from '../active-model.js'
+import { projectsDirFor, findAltCliTranscriptForWorkingDir } from '../active-model.js'
+import { listNonClaudeCliProviders } from '../../cli-detector.js'
 import { isMainChannelsAgent } from '../main-agent.js'
 import { configDirFor } from '../main-transcript-root.js'
 import { PROJECT_ROOT } from '../../config.js'
@@ -41,18 +42,22 @@ function newestTranscript(name: string): string | null {
   // agents/<name>/.claude-config. Reading the host default then shows a stale
   // transcript as if it were live (#2716). Same reason as routes/agents.ts
   // (resolveTranscriptLocation and the transcript tail).
+  const workDir = workingDirFor(name)
   const configDir = configDirFor(name)
-  const dir = projectsDirFor(workingDirFor(name), configDir)
+  const dir = projectsDirFor(workDir, configDir)
+  let claudeFile: { path: string; m: number } | null = null
   try {
-    if (!existsSync(dir)) return null
-    const files = readdirSync(dir)
-      .filter(f => f.endsWith('.jsonl'))
-      .map(f => ({ f, m: statSync(join(dir, f)).mtimeMs }))
-      .sort((a, b) => b.m - a.m)
-    return files.length ? join(dir, files[0].f) : null
-  } catch {
-    return null
-  }
+    if (existsSync(dir)) {
+      const files = readdirSync(dir)
+        .filter(f => f.endsWith('.jsonl'))
+        .map(f => ({ f, m: statSync(join(dir, f)).mtimeMs }))
+        .sort((a, b) => b.m - a.m)
+      if (files.length) claudeFile = { path: join(dir, files[0].f), m: files[0].m }
+    }
+  } catch { /* fall through */ }
+  const alt = configDir === undefined ? findAltCliTranscriptForWorkingDir(workDir) : null
+  if (alt && (!claudeFile || alt.mtimeMs > claudeFile.m)) return alt.file
+  return claudeFile?.path ?? alt?.file ?? null
 }
 
 const CHANNEL_RE = /<channel\b[^>]*>([\s\S]*?)<\/channel>/g
@@ -90,20 +95,35 @@ function buildTimeline(file: string): Entry[] {
     let d: Record<string, unknown>
     try { d = JSON.parse(t) } catch { continue }
     const type = d['type']
-    const ts = typeof d['timestamp'] === 'string' ? (d['timestamp'] as string) : null
+    const ts = typeof d['timestamp'] === 'string'
+      ? (d['timestamp'] as string)
+      : (typeof d['created_at'] === 'string' ? (d['created_at'] as string) : null)
+
+    // Non-Claude CLI provider transcript entries (Antigravity, Codex, or any registered provider)
+    if (type === 'USER_INPUT' || type === 'PLANNER_RESPONSE' || type === 'response_item') {
+      for (const provider of listNonClaudeCliProviders()) {
+        const parsed = provider.parseTranscriptLine(d, clip)
+        if (parsed.timelineItems.length > 0) {
+          entries.push(...parsed.timelineItems)
+          break
+        }
+      }
+      continue
+    }
+
     const msg = d['message'] as Record<string, unknown> | undefined
     if (!msg) continue
 
     if (type === 'user') {
       const content = msg['content']
-      const asText = typeof content === 'string' ? content : ''
-      // Only surface real inbound channel messages; skip tool results,
-      // system-reminders and slash-command echoes.
-      if (asText.includes('<channel')) {
-        let m: RegExpExecArray | null
-        CHANNEL_RE.lastIndex = 0
-        while ((m = CHANNEL_RE.exec(asText)) !== null) {
-          const inner = m[1].trim()
+      // Claude transcripts can store channel input as a string or text blocks.
+      // Tool results and slash-command echoes are not incoming chat messages.
+      const texts = typeof content === 'string' ? [content] : Array.isArray(content)
+        ? content.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : [])
+        : []
+      for (const text of texts) {
+        for (const match of text.matchAll(CHANNEL_RE)) {
+          const inner = match[1].trim()
           if (inner) entries.push({ ts, kind: 'in', text: clip(inner) })
         }
       }

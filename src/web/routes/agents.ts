@@ -2,7 +2,7 @@ import { readPlanTokenStatus, type PlanTokenLaunchStatus } from '../plan-token-l
 import { validateAgentEngine, preflightCodexHome, syncCodexInstructions, omitDefaultCodexIdentity, codexHomeFor, type AgentEngine } from '../agent-engine.js'
 import { readAgentEngineConfig, readAgentEngineConfigSafe, readAgentGromzo, validateAgentEngineConfig } from '../agent-config.js'
 import { boundaryConfigInput, engineBoundaryReview, readEngineBoundaryStore, recordFromEngineConfig, withoutBoundaryKeys, writeEngineBoundaryRecord } from '../agent-engine-boundary.js'
-import { isSingleLineEnvValue } from '../../env.js'
+import { isSingleLineEnvValue, updateEnvFile } from '../../env.js'
 import { existsSync, readFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, copyFileSync } from 'node:fs'
 import { join, extname, dirname } from 'node:path'
 import { homedir, platform, tmpdir } from 'node:os'
@@ -31,6 +31,15 @@ import { OWNER_DISPLAY_NAME_MAX_INPUT, ownerDisplayName, packageDescription, pac
 import { readUpdatingTrace } from '../agent-package/update.js'
 
 import { claudeSupportForCli, CLAUDE_MODEL_MIN_CLI } from '../../claude-cli-support.js'
+import {
+  getCliTypeForModel,
+  getCodexAvailableModels,
+  getAgyAvailableModels,
+  detectAvailableClis,
+  readInstructionFile,
+  writeUniversalInstructionFile,
+  type CliType,
+} from '../../cli-detector.js'
 import { CHANNEL_PLUGIN_IDS } from '../plugin-ids.js'
 import { getSecret, setSecret, deleteSecret, listSecrets } from '../vault.js'
 import { codexLoginStatus, startCodexDeviceLogin, cancelCodexDeviceLogin, codexApiKeyLogin, codexLogout } from '../codex-login.js'
@@ -533,6 +542,7 @@ export interface AgentSummary {
   /** The concrete model id this agent resolves to. Unchanged meaning: for a
    *  config that names a `model`, this is exactly what it always was. */
   model: string
+  cliType?: CliType
   /** Card c755f4b2 Block B: how `model` was arrived at. Metadata only -- it
    *  reports the existing resolution, it does not change it. */
   modelProfile: string | null
@@ -662,7 +672,7 @@ export function resolveTranscriptLocation(name: string): { workingDir: string; c
 function getAgentSummary(name: string): AgentSummary {
   const dir = agentDir(name)
   const configRoot = agentConfigRoot(name)
-  const claudeMd = readFileOr(join(configRoot, 'CLAUDE.md'), '')
+  const claudeMd = readInstructionFile(configRoot, '')
   const soulMd = readFileOr(join(dir, 'SOUL.md'), '')
   const tg = readAgentTelegramConfig(name)
   const dc = readAgentDiscordConfig(name)
@@ -691,8 +701,9 @@ function getAgentSummary(name: string): AgentSummary {
   const isMain = isMainChannelsAgent(name)
   const remote = readAgentRemoteConfig(name)
   const mainSessionName = isMain ? MAIN_CHANNELS_SESSION : agentSessionName(name)
+  const mainPane = isMain ? capturePane(MAIN_CHANNELS_SESSION) : null
   const runState: AgentRunState = isMain
-    ? (capturePane(MAIN_CHANNELS_SESSION) !== null ? 'running' : 'stopped')
+    ? (mainPane !== null ? 'running' : 'stopped')
     : agentRunStateCached(name, remote.host != null)
   const running = runState === 'running'
   const session = running ? mainSessionName : undefined
@@ -700,7 +711,7 @@ function getAgentSummary(name: string): AgentSummary {
 
   // Reauth badge: only meaningful for a running session (a stopped agent has
   // no pane to inspect). One capture-pane per running agent on the list poll.
-  const reauth = running ? detectReauthNeeded(capturePane(mainSessionName)) : { needsReauth: false }
+  const reauth = running ? detectReauthNeeded(isMain ? mainPane : capturePane(mainSessionName)) : { needsReauth: false }
 
   // The main agent runs in PROJECT_ROOT, not in agents/<name>; see
   // resolveTranscriptLocation.
@@ -717,6 +728,7 @@ function getAgentSummary(name: string): AgentSummary {
     // MIOAGENTB4-1122 (plan 8.4, D11): an interrupted package update shows, instead of looking like an available one.
     interruptedUpdate: readUpdatingTrace(name),
     model: modelResolution.model,
+    cliType: getCliTypeForModel(modelResolution.model),
     modelProfile: typeof agentModelConfig.modelProfile === 'string' ? agentModelConfig.modelProfile : null,
     modelSource: modelResolution.source,
     modelProfileError: modelResolution.error ?? null,
@@ -766,7 +778,7 @@ function getAgentDetail(name: string): AgentDetail {
   const dir = agentDir(name)
   const configRoot = agentConfigRoot(name)
   const summary = getAgentSummary(name)
-  const claudeMd = readFileOr(join(configRoot, 'CLAUDE.md'), '')
+  const claudeMd = readInstructionFile(configRoot, '')
   const soulMd = readFileOr(join(dir, 'SOUL.md'), '')
   const mcpJson = readFileOr(join(dir, '.mcp.json'), '{}')
 
@@ -812,7 +824,19 @@ function getAgentDetail(name: string): AgentDetail {
 }
 
 export function listAgentSummaries(): AgentSummary[] {
-  return withTmuxBatch(() => listAgentNames().map(getAgentSummary))
+  return withTmuxBatch(() => {
+    const names = listAgentNames()
+    const localSessions: string[] = []
+    for (const name of names) {
+      if (isMainChannelsAgent(name)) {
+        localSessions.push(MAIN_CHANNELS_SESSION)
+      } else if (readAgentRemoteConfig(name).host == null && agentRunStateCached(name, false) === 'running') {
+        localSessions.push(agentSessionName(name))
+      }
+    }
+    if (localSessions.length >= 2) prefetchPaneCaptures(localSessions)
+    return names.map(getAgentSummary)
+  })
 }
 
 // Max inter-agent messages a single main-agent inbox drain returns. The rest
@@ -1094,7 +1118,7 @@ export async function setupAgentChannel(name: string, provider: ChannelProviderT
     return { status: 200, body: { ok: true, botName: 'Google Chat', restarted: gcRestarted, wasRunning: gcWasRunning, ...(gcRestartError ? { restartError: gcRestartError, restartCommand: channelsRestartCommand() } : {}) } }
   }
 
-  const { botToken, appToken, channelId, extra, allowFrom } = data as { botToken: string; appToken?: string; channelId?: string; extra?: unknown; allowFrom?: unknown }
+  const { botToken, appToken, channelId, extra, allowFrom, preserveAccess } = data as { botToken: string; appToken?: string; channelId?: string; extra?: unknown; allowFrom?: unknown; preserveAccess?: boolean }
   if (!botToken?.trim()) { return { status: 400, body: { error: 'botToken is required' } } }
   // Each token goes into the channel .env as one KEY=value line (ENVTEAMSNAME1028); refused before any network check.
   if (![botToken, appToken ?? '', channelId ?? ''].every((v) => typeof v === 'string' && isSingleLineEnvValue(v.trim()))) {
@@ -1175,6 +1199,21 @@ export async function setupAgentChannel(name: string, provider: ChannelProviderT
   // sub-agents under agents/<name>/.claude/channels/<provider>.
   const stateDir = isMain ? channelStateDir(provider) : channelStateDir(provider, agentDir(name))
   mkdirSync(stateDir, { recursive: true })
+  const accessPath = join(stateDir, 'access.json')
+  let preservedAccess: Record<string, unknown> | null = null
+  if (preserveAccess === true && !accessAllowFrom && existsSync(accessPath)) {
+    try {
+      preservedAccess = readJsonObjectForWrite(accessPath)
+    } catch (err) {
+      return {
+        status: 500,
+        body: {
+          error: 'access.json exists but cannot be read or is not valid JSON; nothing was changed',
+          detail: err instanceof Error ? err.message : String(err),
+        },
+      }
+    }
+  }
   const tokenKey = provider === 'slack' ? 'SLACK_BOT_TOKEN'
     : provider === 'discord' ? 'DISCORD_BOT_TOKEN'
     : 'TELEGRAM_BOT_TOKEN'
@@ -1186,12 +1225,14 @@ export async function setupAgentChannel(name: string, provider: ChannelProviderT
     envContent += `DISCORD_CHANNEL_ID=${channelId.trim()}\n`
   }
   atomicWriteFileSync(join(stateDir, '.env'), envContent, { mode: 0o600 })
-  atomicWriteFileSync(join(stateDir, 'access.json'), JSON.stringify({
-    dmPolicy: accessAllowFrom ? 'allowlist' : 'pairing',
-    allowFrom: accessAllowFrom ?? [],
-    groups: {},
-    pending: {},
-  }, null, 2))
+  if (!preservedAccess) {
+    atomicWriteFileSync(accessPath, JSON.stringify({
+      dmPolicy: accessAllowFrom ? 'allowlist' : 'pairing',
+      allowFrom: accessAllowFrom ?? [],
+      groups: {},
+      pending: {},
+    }, null, 2))
+  }
 
   // Main agent doesn't have an agent-config.json or enabled-plugins entry
   // (the channels session reuses the system claude install), so skip the
@@ -1201,6 +1242,13 @@ export async function setupAgentChannel(name: string, provider: ChannelProviderT
   let wasRunning = false
   let restartError: string | undefined
   if (isMain) {
+    if (provider === 'telegram') {
+      const envUpdates: Record<string, string> = { TELEGRAM_BOT_TOKEN: botToken.trim() }
+      if (accessAllowFrom && accessAllowFrom.length > 0) {
+        envUpdates.ALLOWED_CHAT_ID = accessAllowFrom[0]
+      }
+      updateEnvFile(envUpdates)
+    }
     const outcome = mainChannelsRestartOutcome(await hardRestartMarveenChannels())
     restarted = outcome.restarted
     restartError = outcome.restartError
@@ -1357,6 +1405,10 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       openrouterConfigured: hasOpenRouter,
       // Custom Anthropic-compatible providers defined in store/custom-providers.json.
       customProviders: listCustomProviders(),
+      // Multi-CLI adapters (Codex, Antigravity)
+      codex: getCodexAvailableModels(),
+      agy: getAgyAvailableModels(),
+      cliTools: detectAvailableClis(),
       // HOSTINGERSUBAGENTAUTH1122: the create form's warning and router preselection.
       subAgentAuth: readSubAgentAuthAdvice(),
     })
@@ -2273,7 +2325,10 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       const pending = access.pending || {}
       const entry = pending[code.trim()]
 
-      if (!entry) { json(res, { error: 'Invalid or expired code' }, 404); return true }
+      if (!entry || (typeof entry.expiresAt === 'number' && entry.expiresAt <= Date.now())) {
+        json(res, { error: 'Invalid or expired code' }, 404)
+        return true
+      }
 
       if (!access.allowFrom) access.allowFrom = []
       if (!access.allowFrom.includes(entry.senderId)) {
@@ -2320,6 +2375,67 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       json(res, { users, groups })
     } catch {
       json(res, { users: [], groups: [] })
+    }
+    return true
+  }
+
+  // POST /api/agents/:name/channels/:provider/allowed -- add user/chat/group ID manually
+  if (allowedListMatch && method === 'POST') {
+    const [name, provider] = allowedListMatch
+    if (name !== MAIN_AGENT_ID && !existsSync(agentDir(name))) {
+      json(res, { error: 'Agent not found' }, 404)
+      return true
+    }
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Adding an allowed user or group needs the dashboard login (an owner session).')
+      return true
+    }
+    const body = await readBody(req)
+    let rawId = ''
+    let kind: 'user' | 'group' = 'user'
+    try {
+      const parsed = JSON.parse(body.toString()) as { id?: unknown; kind?: unknown }
+      rawId = typeof parsed.id === 'string' ? parsed.id.trim() : ''
+      if (parsed.kind === 'group') kind = 'group'
+    } catch {
+      json(res, { error: 'Invalid JSON body' }, 400)
+      return true
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(rawId)) {
+      json(res, { error: 'Valid id is required (letters, digits, _ or -)' }, 400)
+      return true
+    }
+    const chDir = name === MAIN_AGENT_ID
+      ? channelStateDir(provider)
+      : channelStateDir(provider, agentDir(name))
+    mkdirSync(chDir, { recursive: true })
+    const accessPath = join(chDir, 'access.json')
+    const access = readChannelAccessForWrite(res, accessPath)
+    if (!access) return true
+    try {
+      if (kind === 'group') {
+        if (!access.groups || typeof access.groups !== 'object') access.groups = {}
+        if (!access.groups[rawId]) {
+          access.groups[rawId] = { requireMention: false, allowFrom: [] }
+        }
+      } else {
+        if (!Array.isArray(access.allowFrom)) access.allowFrom = []
+        if (!access.allowFrom.includes(rawId)) access.allowFrom.push(rawId)
+        access.dmPolicy = 'allowlist'
+      }
+      atomicWriteFileSync(accessPath, JSON.stringify(access, null, 2))
+      if (name === MAIN_AGENT_ID && provider === 'telegram' && kind === 'user') {
+        const currentEnv = readFileOr(join(PROJECT_ROOT, '.env'), '')
+        const hasAllowedChat = /^ALLOWED_CHAT_ID=\S+/m.test(currentEnv)
+        if (!hasAllowedChat || access.allowFrom.length === 1) {
+          updateEnvFile({ ALLOWED_CHAT_ID: rawId })
+        }
+      }
+      logger.info({ name, provider, kind, id: rawId }, 'Channel allowlist entry added')
+      json(res, { ok: true, kind, id: rawId })
+    } catch (err) {
+      logger.error({ err }, 'Failed to add allowlist entry')
+      json(res, { error: 'Failed to add allowlist entry' }, 500)
     }
     return true
   }
@@ -3319,13 +3435,17 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       writeAgentCodeMode(name, data.codeMode === true)
     }
     if (data.claudeMd !== undefined) {
-      atomicWriteFileSync(join(configRoot, 'CLAUDE.md'), claudeMdBytes ?? data.claudeMd)
+      if (packageAgent || nextEngineConfig.engine === 'codex') {
+        atomicWriteFileSync(join(configRoot, 'CLAUDE.md'), claudeMdBytes ?? data.claudeMd)
+      } else {
+        writeUniversalInstructionFile(configRoot, data.claudeMd)
+      }
       // MIOAGENTINSTALL1114 (plan 7.2, Dani A3): a saved shell without the fleet-roster block would look like an
       // unfinished install; the roster writer puts the block back at once. The text is the owner's, so the save is
       // not refused when that fails: it is logged loudly instead.
       if (packageAgent) {
         ensureFleetRosterSection(name)
-        if (!hasLaunchTrace(readFileOr(join(configRoot, 'CLAUDE.md'), ''))) {
+        if (!hasLaunchTrace(readInstructionFile(configRoot, ''))) {
           logger.error({ name }, 'package agent CLAUDE.md saved, but the fleet-roster block could not be written back')
         }
       }

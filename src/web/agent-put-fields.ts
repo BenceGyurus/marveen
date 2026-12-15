@@ -19,7 +19,7 @@ export const AGENT_PUT_WRITABLE_FIELDS = [
   'modelProfile', 'customProvider', 'codeMode', 'skillOverrides', 'displayName',
 ] as const
 
-// APIAGENTWRITE1104: the fields that change what an agent is told (CLAUDE.md, SOUL.md), what it runs (.mcp.json: a
+// APIAGENTWRITE1104: the fields that change what an agent is told (AGENTS.md / CLAUDE.md, SOUL.md), what it runs (.mcp.json: a
 // server there is a command started at the next launch), where its prompt goes (customProvider), which login or key it
 // runs under (authMode, apiKey, claudePlan), its memory boundary (memoryIsolation) or how Claude Code runs (codeMode,
 // CODEMODEFLAG1119: an experimental mode switched on by an env var at launch) or which skills it is shown and how

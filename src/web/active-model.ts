@@ -2,6 +2,67 @@ import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, 
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { encodeClaudeProjectDir } from '../claude-project-dir.js'
+import { getCliProvider, listNonClaudeCliProviders, formatCliModelId, type CliType } from '../cli-detector.js'
+
+/**
+ * Locate the newest non-Claude CLI (`agy`, `codex`, or any registered provider)
+ * transcript JSONL for `workingDir`, or null when none has a session log for that workspace.
+ */
+export function findAltCliTranscriptForWorkingDir(
+  workingDir: string,
+  homeDirOverride?: string,
+  cliFilter?: CliType,
+): { cli: CliType; file: string; mtimeMs: number } | null {
+  const isFilterInSecondArg = homeDirOverride === 'agy' || homeDirOverride === 'codex'
+  const effectiveFilter = cliFilter ?? (isFilterInSecondArg ? (homeDirOverride as CliType) : undefined)
+  const explicitHome = !isFilterInSecondArg && homeDirOverride ? homeDirOverride : undefined
+  if (process.env.VITEST && !explicitHome) return null
+  const home = explicitHome ?? homedir()
+  let best: { cli: CliType; file: string; mtimeMs: number } | null = null
+
+  for (const provider of listNonClaudeCliProviders()) {
+    if (effectiveFilter && provider.id !== effectiveFilter) continue
+    const found = provider.findTranscript(workingDir, home)
+    if (found && (!best || found.mtimeMs > best.mtimeMs)) {
+      best = { cli: provider.id, file: found.file, mtimeMs: found.mtimeMs }
+    }
+  }
+
+  return best
+}
+
+export function readAltCliActiveModel(workingDir: string, sinceUnixSec?: number, homeDirOverride?: string): string | null {
+  try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
+    if (!alt) return null
+    const provider = getCliProvider(alt.cli)
+    const size = statSync(alt.file).size
+    const len = Math.min(size, 512 * 1024)
+    const fd = openSync(alt.file, 'r')
+    let text = ''
+    try {
+      const buf = Buffer.alloc(len)
+      const n = readSync(fd, buf, 0, len, size - len)
+      text = buf.toString('utf-8', 0, n)
+    } finally { closeSync(fd) }
+    const lines = text.split('\n')
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim()
+      if (!line.startsWith('{')) continue
+      try {
+        const entry = JSON.parse(line) as Record<string, unknown>
+        const parsed = provider.parseTranscriptLine(entry)
+        if (!parsed.model) continue
+        if (sinceUnixSec !== undefined && parsed.tsMs !== null) {
+          const lineUnix = Math.floor(parsed.tsMs / 1000)
+          if (lineUnix < sinceUnixSec) continue
+        }
+        return formatCliModelId(alt.cli, parsed.model) || parsed.model
+      } catch { /* skip */ }
+    }
+  } catch { /* ignore */ }
+  return null
+}
 
 // Claude Code writes one .jsonl session log per session under
 // ~/.claude/projects/<encoded-working-dir>/. Every assistant turn carries the
@@ -148,18 +209,21 @@ export function readActiveModelFromProjectDir(workingDir: string, sinceUnixSec?:
   if (cached && cached.expiresAt > now) return cached.value
   let value: string | null = null
   try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir)
     const dir = projectsDirFor(workingDir, configDir)
     if (!existsSync(dir)) {
-      cache.set(cacheKey, { value: null, expiresAt: now + TTL_MS })
-      return null
+      const altVal = alt ? readAltCliActiveModel(workingDir, sinceUnixSec) : null
+      cache.set(cacheKey, { value: altVal, expiresAt: now + TTL_MS })
+      return altVal
     }
     const jsonls = readdirSync(dir)
       .filter(f => f.endsWith('.jsonl'))
       .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime)
-    if (jsonls.length === 0) {
-      cache.set(cacheKey, { value: null, expiresAt: now + TTL_MS })
-      return null
+    if (jsonls.length === 0 || (alt && alt.mtimeMs > jsonls[0].mtime)) {
+      const altVal = alt ? readAltCliActiveModel(workingDir, sinceUnixSec) : null
+      cache.set(cacheKey, { value: altVal, expiresAt: now + TTL_MS })
+      return altVal
     }
     value = lastAnswerInTranscript<string>(`active-model:${sinceUnixSec ?? ''}`, join(dir, jsonls[0].f), (entry) => {
       const model = entry?.message?.model
@@ -182,14 +246,30 @@ export function readActiveModelFromProjectDir(workingDir: string, sinceUnixSec?:
 // /model sent after it has not been measured yet (ELSOKOR922 Phase 7 A-smoke:
 // the hold reverted to sonnet at 14:52, /model at 14:53 still read "opus" from
 // the 14:47 turn, with nothing saying the reading was stale).
-export function readLastAssistantModel(workingDir: string, configDir?: string): { model: string; atMs: number } | null {
+export function readLastAssistantModel(workingDir: string, configDir?: string, homeDirOverride?: string): { model: string; atMs: number } | null {
   try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
     const dir = projectsDirFor(workingDir, configDir)
-    if (!existsSync(dir)) return null
-    const newest = readdirSync(dir)
-      .filter(f => f.endsWith('.jsonl'))
-      .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime)[0]
+    const newest = existsSync(dir)
+      ? readdirSync(dir)
+          .filter(f => f.endsWith('.jsonl'))
+          .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
+          .sort((a, b) => b.mtime - a.mtime)[0]
+      : undefined
+    if (alt && (!newest || alt.mtimeMs > newest.mtime)) {
+      const provider = getCliProvider(alt.cli)
+      const lines = readFileSync(alt.file, 'utf-8').split('\n')
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim()
+        if (!line.startsWith('{')) continue
+        try {
+          const parsed = provider.parseTranscriptLine(JSON.parse(line) as Record<string, unknown>)
+          if (parsed.model && parsed.tsMs !== null) {
+            return { model: formatCliModelId(alt.cli, parsed.model) || parsed.model, atMs: parsed.tsMs }
+          }
+        } catch { /* skip */ }
+      }
+    }
     if (!newest) return null
     const lines = readFileSync(join(dir, newest.f), 'utf-8').split('\n')
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -230,14 +310,39 @@ function isLocalCommandLine(e: { type?: unknown; message?: { content?: unknown }
   return typeof c === 'string' && /^\s*<(local-command-(stdout|stderr|caveat)|command-name)>/.test(c)
 }
 
-export function readLastTurnActivityMs(workingDir: string, configDir?: string): number | null {
+export function readLastTurnActivityMs(workingDir: string, configDir?: string, homeDirOverride?: string): number | null {
   try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
     const dir = projectsDirFor(workingDir, configDir)
-    if (!existsSync(dir)) return null
-    const newest = readdirSync(dir)
-      .filter(f => f.endsWith('.jsonl'))
-      .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs, size: statSync(join(dir, f)).size }))
-      .sort((a, b) => b.mtime - a.mtime)[0]
+    const newest = existsSync(dir)
+      ? readdirSync(dir)
+          .filter(f => f.endsWith('.jsonl'))
+          .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs, size: statSync(join(dir, f)).size }))
+          .sort((a, b) => b.mtime - a.mtime)[0]
+      : undefined
+    if (alt && (!newest || alt.mtimeMs > newest.mtime)) {
+      const provider = getCliProvider(alt.cli)
+      const altSize = statSync(alt.file).size
+      const fd = openSync(alt.file, 'r')
+      let text: string
+      try {
+        const len = Math.min(altSize, TURN_TAIL_BYTES)
+        const buf = Buffer.alloc(len)
+        readSync(fd, buf, 0, len, altSize - len)
+        text = buf.toString('utf-8')
+      } finally { closeSync(fd) }
+      const lines = text.split('\n')
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim()
+        if (!line.startsWith('{')) continue
+        try {
+          const parsed = provider.parseTranscriptLine(JSON.parse(line) as Record<string, unknown>)
+          if (parsed.isTurnActivity && parsed.tsMs !== null) return parsed.tsMs
+        } catch { /* skip */ }
+      }
+      if (altSize <= TURN_TAIL_BYTES) return 0
+      return null
+    }
     if (!newest) return null
     const fd = openSync(join(dir, newest.f), 'r')
     let text: string
@@ -280,30 +385,37 @@ const ctxCache = new Map<string, { value: number | null; expiresAt: number }>()
 // null when there is no transcript / no usage yet (fresh session). This is what
 // the dashboard surfaces so the operator can see a session growing heavy and
 // decide to restart it.
-export function readContextTokensFromProjectDir(workingDir: string, configDir?: string): number | null {
+export function readContextTokensFromProjectDir(workingDir: string, configDir?: string, homeDirOverride?: string): number | null {
   const now = Date.now()
-  const cacheKey = `${workingDir}:${configDir ?? ''}`
+  const cacheKey = `${workingDir}:${configDir ?? ''}:${homeDirOverride ?? ''}`
   const cached = ctxCache.get(cacheKey)
   if (cached && cached.expiresAt > now) return cached.value
   let value: number | null = null
   try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
     const dir = projectsDirFor(workingDir, configDir)
-    if (existsSync(dir)) {
-      const jsonls = readdirSync(dir)
-        .filter(f => f.endsWith('.jsonl'))
-        .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime)
-      if (jsonls.length > 0) {
-        value = lastAnswerInTranscript<number>('context-tokens', join(dir, jsonls[0].f), (entry) => {
-          const u = entry?.message?.usage
-          if (!u || typeof u !== 'object') return undefined
-          const inp = Number(u.input_tokens) || 0
-          const cr = Number(u.cache_read_input_tokens) || 0
-          const cc = Number(u.cache_creation_input_tokens) || 0
-          const total = inp + cr + cc
-          return total > 0 ? total : undefined
-        })
-      }
+    const jsonls = existsSync(dir)
+      ? readdirSync(dir)
+          .filter(f => f.endsWith('.jsonl'))
+          .map(f => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
+          .sort((a, b) => b.mtime - a.mtime)
+      : []
+    if (alt && (jsonls.length === 0 || alt.mtimeMs > jsonls[0].mtime)) {
+      const provider = getCliProvider(alt.cli)
+      value = lastAnswerInTranscript<number>('context-tokens', alt.file, (entry) => {
+        const parsed = provider.parseTranscriptLine((entry ?? {}) as Record<string, unknown>)
+        return parsed.contextTokens
+      })
+    } else if (jsonls.length > 0) {
+      value = lastAnswerInTranscript<number>('context-tokens', join(dir, jsonls[0].f), (entry) => {
+        const u = entry?.message?.usage
+        if (!u || typeof u !== 'object') return undefined
+        const inp = Number(u.input_tokens) || 0
+        const cr = Number(u.cache_read_input_tokens) || 0
+        const cc = Number(u.cache_creation_input_tokens) || 0
+        const total = inp + cr + cc
+        return total > 0 ? total : undefined
+      })
     }
   } catch { /* fall through */ }
   ctxCache.set(cacheKey, { value, expiresAt: now + TTL_MS })
@@ -406,16 +518,19 @@ export function readAutoCompactPointFromProjectDir(workingDir: string, configDir
  * the newest file; this exposes it rather than recomputing the selection
  * differently, so the two always describe the SAME transcript.
  */
-export function readTranscriptMtimeFromProjectDir(workingDir: string, configDir?: string): number | null {
+export function readTranscriptMtimeFromProjectDir(workingDir: string, configDir?: string, homeDirOverride?: string): number | null {
   try {
-    const dir = projectsDirFor(workingDir, configDir)
-    if (!existsSync(dir)) return null
     let newest: number | null = null
-    for (const f of readdirSync(dir)) {
-      if (!f.endsWith('.jsonl')) continue
-      const m = statSync(join(dir, f)).mtimeMs
-      if (newest === null || m > newest) newest = m
+    const dir = projectsDirFor(workingDir, configDir)
+    if (existsSync(dir)) {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.jsonl')) continue
+        const m = statSync(join(dir, f)).mtimeMs
+        if (newest === null || m > newest) newest = m
+      }
     }
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
+    if (alt && (newest === null || alt.mtimeMs > newest)) newest = alt.mtimeMs
     return newest
   } catch { return null }
 }
@@ -440,19 +555,25 @@ export function readTranscriptTailFromProjectDir(
   workingDir: string,
   configDir?: string,
   maxBytes: number = TRANSCRIPT_TAIL_BYTES,
+  homeDirOverride?: string,
 ): string | null {
   try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
     const dir = projectsDirFor(workingDir, configDir)
-    if (!existsSync(dir)) return null
-    let newest: { f: string; m: number } | null = null
-    for (const f of readdirSync(dir)) {
-      if (!f.endsWith('.jsonl')) continue
-      let m: number
-      try { m = statSync(join(dir, f)).mtimeMs } catch { continue }
-      if (newest === null || m > newest.m) newest = { f, m }
+    let newest: { path: string; m: number } | null = null
+    if (existsSync(dir)) {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.jsonl')) continue
+        let m: number
+        try { m = statSync(join(dir, f)).mtimeMs } catch { continue }
+        if (newest === null || m > newest.m) newest = { path: join(dir, f), m }
+      }
+    }
+    if (alt && (newest === null || alt.mtimeMs > newest.m)) {
+      newest = { path: alt.file, m: alt.mtimeMs }
     }
     if (newest === null) return null
-    const fd = openSync(join(dir, newest.f), 'r')
+    const fd = openSync(newest.path, 'r')
     try {
       const size = fstatSync(fd).size
       const len = Math.min(size, maxBytes)
@@ -522,16 +643,23 @@ export function readLastConversationTsFromProjectDir(
   workingDir: string,
   configDir?: string,
   tailBytes = 512 * 1024,
+  homeDirOverride?: string,
 ): number | null {
   try {
+    const alt = findAltCliTranscriptForWorkingDir(workingDir, homeDirOverride)
     const dir = projectsDirFor(workingDir, configDir)
-    if (!existsSync(dir)) return null
     let newestFile: string | null = null
     let newestMtime = -1
-    for (const f of readdirSync(dir)) {
-      if (!f.endsWith('.jsonl')) continue
-      const m = statSync(join(dir, f)).mtimeMs
-      if (m > newestMtime) { newestMtime = m; newestFile = join(dir, f) }
+    if (existsSync(dir)) {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.jsonl')) continue
+        const m = statSync(join(dir, f)).mtimeMs
+        if (m > newestMtime) { newestMtime = m; newestFile = join(dir, f) }
+      }
+    }
+    if (alt && alt.mtimeMs > newestMtime) {
+      newestMtime = alt.mtimeMs
+      newestFile = alt.file
     }
     if (newestFile === null) return null
 
@@ -560,7 +688,7 @@ export function readLastConversationTsFromProjectDir(
         if (!line.startsWith('{')) continue
         let o: Record<string, unknown>
         try { o = JSON.parse(line) as Record<string, unknown> } catch { continue }
-        const ts = o.timestamp
+        const ts = typeof o.timestamp === 'string' ? o.timestamp : (typeof o.created_at === 'string' ? o.created_at : null)
         if (typeof ts !== 'string') continue
         const ms = Date.parse(ts)
         if (Number.isFinite(ms) && (newest === null || ms > newest)) newest = ms

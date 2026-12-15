@@ -171,7 +171,7 @@ FORCE_REBUILD="${FORCE_REBUILD:-0}"
 for arg in "$@"; do
   case "$arg" in
     --reseed-fleet|--security-reseed) RESEED_FLEET=1 ;;
-    --regen-claudemd) REGEN_CLAUDEMD=1 ;;
+    --regen-claudemd|--regen-agentsmd|--regen-persona) REGEN_CLAUDEMD=1 ;;
     --rebuild) FORCE_REBUILD=1 ;;
   esac
 done
@@ -1111,6 +1111,10 @@ install_keepalive_probe_timer() {
     _tz_line="# no explicit TZ detected; inheriting host default"
     _tz="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || true)"
     [ -n "$_tz" ] && [ "$_tz" != "UTC" ] && _tz_line="Environment=TZ=$_tz"
+    local _brew_seg=""
+    if command -v brew >/dev/null 2>&1; then
+      _brew_seg=":$(dirname "$(command -v brew)")"
+    fi
     cat >"$units_dir/${_ka_unit}.service" <<EOF
 [Unit]
 Description=${_bot_name} token-free idle-path channel keepalive probe
@@ -1119,7 +1123,7 @@ Description=${_bot_name} token-free idle-path channel keepalive probe
 Type=oneshot
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/scripts/channel-keepalive-probe.sh
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin${_brew_seg}:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 ${_tz_line}
 StandardOutput=append:$INSTALL_DIR/store/channel-keepalive-probe.log
@@ -1362,6 +1366,10 @@ install_main_inbox_observer_unit() {
     _tz_line="# no explicit TZ detected; inheriting host default"
     _tz="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || true)"
     [ -n "$_tz" ] && [ "$_tz" != "UTC" ] && _tz_line="Environment=TZ=$_tz"
+    local _brew_seg=""
+    if command -v brew >/dev/null 2>&1; then
+      _brew_seg=":$(dirname "$(command -v brew)")"
+    fi
     cat >"$units_dir/${_io_unit}.service" <<EOF
 [Unit]
 Description=${_bot_name} out-of-process observer of the main agent's inbox queue
@@ -1370,7 +1378,7 @@ Description=${_bot_name} out-of-process observer of the main agent's inbox queue
 Type=oneshot
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/scripts/main-inbox-observer.sh
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin${_brew_seg}:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 ${_tz_line}
 StandardOutput=append:$INSTALL_DIR/store/main-inbox-observer.log
@@ -1507,6 +1515,96 @@ migrate_gromzo_provider() {
   return 0
 }
 
+_update_has_telegram_token() {
+  local _cand _val
+  for _cand in \
+    "$INSTALL_DIR/.env" \
+    "$INSTALL_DIR/store/.claude-channels/telegram/.env" \
+    "$INSTALL_DIR/store/.channels/telegram/.env" \
+    "$INSTALL_DIR/.claude/channels/telegram/.env" \
+    "$HOME/.claude/channels/telegram/.env" \
+    "$HOME/.claude/channels/telegram-coordinator/.env"; do
+    [ -f "$_cand" ] || continue
+    _val="$(grep -E '^TELEGRAM_BOT_TOKEN=' "$_cand" 2>/dev/null | head -1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+    [ -n "$_val" ] && return 0
+  done
+  return 1
+}
+
+install_channel_coordinator_unit() {
+  [ -f "$INSTALL_DIR/dist/channel-coordinator.js" ] || return 0
+  if ! _update_has_telegram_token; then
+    return 0
+  fi
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    if [ -x "$INSTALL_DIR/scripts/install-channel-coordinator.sh" ]; then
+      _cc_lbl="$("$INSTALL_DIR/scripts/install-channel-coordinator.sh" --print-label 2>/dev/null | head -1 || true)"
+      if [ -n "$_cc_lbl" ] && [ ! -f "$HOME/Library/LaunchAgents/${_cc_lbl}.plist" ]; then
+        "$INSTALL_DIR/scripts/install-channel-coordinator.sh" --load >/dev/null 2>&1 || true
+      fi
+    fi
+    return 0
+  fi
+  [ "$(uname -s 2>/dev/null)" = "Linux" ] || return 0
+  local units_dir="${1:-$HOME/.config/systemd/user}"
+  [ -d "$units_dir" ] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  pidof systemd >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1 || return 0
+  local _node_bin
+  _node_bin="$(command -v node || true)"
+  [ -n "$_node_bin" ] || return 0
+  for chan_unit in "$units_dir/"*-channels.service; do
+    [ -f "$chan_unit" ] || continue
+    local _svc_id _cc_unit _bot_name _tz_line _tz
+    _svc_id="$(basename "$chan_unit" -channels.service)"
+    _cc_unit="${_svc_id}-channel-coordinator"
+    if [ ! -f "$units_dir/${_cc_unit}.service" ]; then
+      _bot_name="$(sed -n 's/^BOT_NAME=//p' "$INSTALL_DIR/.env" 2>/dev/null | head -1 | tr -d '"')"
+      [ -n "$_bot_name" ] || _bot_name="Marveen"
+      _tz_line="# no explicit TZ detected; inheriting host default"
+      _tz="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || true)"
+      [ -n "$_tz" ] && [ "$_tz" != "UTC" ] && _tz_line="Environment=TZ=$_tz"
+      local _brew_seg=""
+      if command -v brew >/dev/null 2>&1; then
+        _brew_seg=":$(dirname "$(command -v brew)")"
+      fi
+      cat >"$units_dir/${_cc_unit}.service" <<EOF
+[Unit]
+Description=${_bot_name} Channel Coordinator (telegram)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=$INSTALL_DIR
+ExecStartPre=$INSTALL_DIR/scripts/ensure-native-modules.sh
+ExecStart=${_node_bin} $INSTALL_DIR/dist/channel-coordinator.js
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:$INSTALL_DIR/store/channel-coordinator.log
+StandardError=append:$INSTALL_DIR/store/channel-coordinator.error.log
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin${_brew_seg}:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=$HOME
+Environment=USER=$USER
+${_tz_line}
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload 2>/dev/null || true
+    fi
+    if ! systemctl --user is-active --quiet "${_cc_unit}.service" 2>/dev/null; then
+      if systemctl --user enable --now "${_cc_unit}.service" >/dev/null 2>&1; then
+        echo -e "  Channel coordinator telepitve es elinditva: ${_cc_unit}.service"
+      else
+        echo -e "  FIGYELEM: ${_cc_unit}.service nem indult el -- inditsd kezzel: systemctl --user enable --now ${_cc_unit}.service"
+      fi
+    fi
+  done
+  return 0
+}
+
 run_unit_maintenance() {
   repair_morning_timer "$@"
   migrate_channels_restart "$@"
@@ -1514,6 +1612,7 @@ run_unit_maintenance() {
   install_keepalive_probe_launchd "$@"
   install_stuck_modal_guard_launchd "$@"
   install_main_inbox_observer_unit "$@"
+  install_channel_coordinator_unit "$@"
   strip_legacy_notifier_telegram_env "$@"
   park_morning_timer "$@"
   scrub_rc_secrets
@@ -1638,6 +1737,66 @@ run_seed_refresh() {
   fi
   return 0
 }
+
+# Ensure universal instruction files (AGENTS.md + GEMINI.md/CLAUDE.md symlinks)
+# and SOUL.md exist across the root install and existing sub-agent dirs.
+# Idempotent: migrates legacy CLAUDE.md -> AGENTS.md without clobbering edits,
+# and heals any missing SOUL.md from templates/SOUL.md.template (never overwrites
+# a non-empty SOUL.md).
+_up_env_val() {
+  local raw=""
+  [ -f "$INSTALL_DIR/.env" ] || return 0
+  raw="$(grep -m1 "^$1=" "$INSTALL_DIR/.env" 2>/dev/null | cut -d= -f2- || true)"
+  raw="${raw#\"}"; raw="${raw%\"}"
+  raw="${raw#\'}"; raw="${raw%\'}"
+  printf '%s' "$raw"
+}
+
+ensure_universal_persona_files() {
+  if [ -f "$INSTALL_DIR/.env" ]; then
+    [ -n "${MAIN_AGENT_ID:-}" ] || MAIN_AGENT_ID="$(_up_env_val MAIN_AGENT_ID)"
+    [ -n "${BOT_NAME:-}" ] || BOT_NAME="$(_up_env_val BOT_NAME)"
+    [ -n "${OWNER_NAME:-}" ] || OWNER_NAME="$(_up_env_val OWNER_NAME)"
+    [ -n "${WEB_PORT:-}" ] || WEB_PORT="$(_up_env_val WEB_PORT)"
+  fi
+  [ -f "$INSTALL_DIR/scripts/lib/seed-refresh.sh" ] && . "$INSTALL_DIR/scripts/lib/seed-refresh.sh" || true
+  if [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ]; then
+    (. "$INSTALL_DIR/scripts/lib/persona-template.sh"; sync_universal_instruction_files "$INSTALL_DIR")
+  fi
+  if [ ! -s "$INSTALL_DIR/AGENTS.md" ] && [ -f "$INSTALL_DIR/templates/CLAUDE.md.template" ] && command -v render_persona_file >/dev/null 2>&1; then
+    _ep_chat=""
+    [ -f "$INSTALL_DIR/.env" ] && _ep_chat="$(grep '^CHAT_ID=' "$INSTALL_DIR/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+    _ep_tz="$(. "$INSTALL_DIR/scripts/lib/install-tz.sh" 2>/dev/null; z="$(install_tz "$INSTALL_DIR" 2>/dev/null || true)"; printf '%s' "${z:-UTC}")"
+    if RENDER_CHAT_ID="$_ep_chat" RENDER_TIMEZONE="$_ep_tz" \
+      render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" CLAUDE.md.template)" "$INSTALL_DIR/AGENTS.md"; then
+      [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ] && (. "$INSTALL_DIR/scripts/lib/persona-template.sh"; sync_universal_instruction_files "$INSTALL_DIR")
+      echo -e "  ${GREEN}✓${NC} AGENTS.md legenerálva (+ GEMINI.md, CLAUDE.md link)"
+    fi
+  fi
+  if [ ! -s "$INSTALL_DIR/SOUL.md" ] && [ -f "$INSTALL_DIR/templates/SOUL.md.template" ] && command -v render_persona_file >/dev/null 2>&1; then
+    if render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" SOUL.md.template)" "$INSTALL_DIR/SOUL.md"; then
+      echo -e "  ${GREEN}✓${NC} SOUL.md legenerálva a sablonból"
+    fi
+  fi
+  if [ -d "$INSTALL_DIR/agents" ]; then
+    for _ad in "$INSTALL_DIR"/agents/*/; do
+      [ -d "$_ad" ] || continue
+      if [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ]; then
+        (. "$INSTALL_DIR/scripts/lib/persona-template.sh"; sync_universal_instruction_files "$_ad")
+      fi
+      if [ ! -s "$_ad/SOUL.md" ]; then
+        _aname="$(basename "$_ad")"
+        if [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ] && [ "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; agent_text_lang "$INSTALL_DIR")" = "en" ]; then
+          printf '# %s - SOUL\n\n## Core character\n\nYou are %s, a dedicated specialist sub-agent working under %s for %s.\n\n## Tone & rules\n\n- Concise, factual, execution-first. Deliver results without narrating intermediate plans.\n- Communicate with %s in their language; keep code and technical docs in English.\n- Never use em dashes or filler clichés.\n' \
+            "$_aname" "$_aname" "${BOT_NAME:-Marveen}" "${OWNER_NAME:-Owner}" "${OWNER_NAME:-Owner}" > "$_ad/SOUL.md" 2>/dev/null || true
+        else
+          printf '# %s - SOUL\n\n## Alap karakter\n\nA neved %s. Dedikált szakértő al-ügynök vagy %s csapatában %s megbízásából.\n\n## Hangnem és szabályok\n\n- Tömör, tárgyilagos, végrehajtás-központú kommunikáció felesleges magyarázkodás nélkül.\n- %s-val magyarul kommunikálsz; kód, kommentek és technikai dokumentáció angolul.\n- Gondolatjel (em dash) és AI klisék használata tilos.\n' \
+            "$_aname" "$_aname" "${BOT_NAME:-Marveen}" "${OWNER_NAME:-Gazda}" "${OWNER_NAME:-Gazda}" > "$_ad/SOUL.md" 2>/dev/null || true
+        fi
+      fi
+    done
+  fi
+}
 # Scheduled-task registry: the schedule runner fires a task only if its
 # files hash-match the dashboard's registry (store/claudeclaw.db). A task dir
 # THIS script creates from the seed is entirely shipped content, so it is
@@ -1728,6 +1887,7 @@ if [ "$OLD_VERSION" = "$NEW_VERSION" ]; then
       echo -e "  ${ORANGE}↻${NC} Mar a legfrissebb verzion ($NEW_VERSION), de a dist elavult (built=${BUILT_COMMIT:-none}) -> ongyogyito ujraforditas + restart"
     fi
   elif [ "$RESEED_FLEET" != "1" ] && [ "$REGEN_CLAUDEMD" != "1" ]; then
+    ensure_universal_persona_files
     if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
       echo -e "  ${GREEN}✓${NC} Already on the latest version ($NEW_VERSION)"
     else
@@ -1957,6 +2117,9 @@ if [ -d "$SEED_SKILLS_DIR" ]; then
     echo -e "  ${GREEN}✓${NC} Seed skills: ${SEED_NEW} új, ${SEED_FORCED} frissítve, ${SEED_SKIP} kihagyva"
   fi
 fi
+if [ -f "$INSTALL_DIR/scripts/lib/main-cli-type.sh" ]; then
+  (. "$INSTALL_DIR/scripts/lib/main-cli-type.sh"; sync_universal_skills_dirs "$SKILLS_DIR")
+fi
 
 # Seed scheduled tasks (requires MAIN_AGENT_ID from .env for template substitution)
 SEED_SCHED_DIR="$INSTALL_DIR/seed-scheduled-tasks"
@@ -2043,29 +2206,45 @@ if [ -d "$SEED_SCHED_DIR" ]; then
   fi
 fi
 
-# --- Main CLAUDE.md identity check / optional regen (fleet-reseed only) ------
+ensure_universal_persona_files
+
+# --- Main instruction identity check / optional regen (fleet-reseed / regen) ---
 # A stale install can carry hardcoded references to agents that do not exist
 # here (the origin fleet's roster baked into an old template). We never know
 # those names statically -- and must not bake them into the shipped updater --
 # so we detect the SYMPTOM generically: inter-agent delegation targets in the
-# main CLAUDE.md that are neither this install's main agent nor a real local
-# sub-agent under agents/. Warn only; the operator decides (or opts into regen).
+# main AGENTS.md/CLAUDE.md that are neither this install's main agent nor a real
+# local sub-agent under agents/. Warn only; the operator decides (or opts into regen).
 if [ "$RESEED_FLEET" = "1" ] || [ "$REGEN_CLAUDEMD" = "1" ]; then
   CLAUDE_MD="$INSTALL_DIR/CLAUDE.md"
+  AGENTS_MD="$INSTALL_DIR/AGENTS.md"
   if [ "$REGEN_CLAUDEMD" = "1" ] && [ -f "$INSTALL_DIR/templates/CLAUDE.md.template" ]; then
     # Opt-in: re-render from the canonical template with this install's identity.
-    # Back up first -- the operator may have hand-edited CLAUDE.md.
-    [ -f "$CLAUDE_MD" ] && cp "$CLAUDE_MD" "$CLAUDE_MD.backup-$(date +%Y%m%d-%H%M%S)"
+    # Back up first -- the operator may have hand-edited AGENTS.md / CLAUDE.md.
+    if [ -f "$INSTALL_DIR/AGENTS.md" ]; then
+      cp "$INSTALL_DIR/AGENTS.md" "$INSTALL_DIR/AGENTS.md.backup-$(date +%Y%m%d-%H%M%S)"
+    elif [ -f "$CLAUDE_MD" ]; then
+      cp "$CLAUDE_MD" "$CLAUDE_MD.backup-$(date +%Y%m%d-%H%M%S)"
+    fi
     REGEN_CHAT_ID=""
     [ -f "$INSTALL_DIR/.env" ] && REGEN_CHAT_ID=$(grep '^CHAT_ID=' "$INSTALL_DIR/.env" | cut -d= -f2-)
-    # PERSONARENDERLITERAL1108: the shared literal render, through a temp file: a failed render keeps CLAUDE.md as it was.
+    # PERSONARENDERLITERAL1108: the shared literal render, through a temp file: a failed render keeps existing files as they were.
     if RENDER_CHAT_ID="$REGEN_CHAT_ID" RENDER_TIMEZONE="$(. "$INSTALL_DIR/scripts/lib/install-tz.sh"; z="$(install_tz "$INSTALL_DIR")"; printf '%s' "${z:-UTC}")" \
       render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" CLAUDE.md.template)" "$CLAUDE_MD"; then
-      echo -e "  ${GREEN}✓${NC} CLAUDE.md újrarenderelve a sablonból (előző verzió mentve: CLAUDE.md.backup-*)"
+      [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ] && (. "$INSTALL_DIR/scripts/lib/persona-template.sh"; sync_universal_instruction_files "$INSTALL_DIR" promote-claudemd)
+      echo -e "  ${GREEN}✓${NC} AGENTS.md újrarenderelve a sablonból (+ GEMINI.md, CLAUDE.md link; előző mentve: *.backup-*)"
     else
-      echo -e "  ${RED}HIBA:${NC} a CLAUDE.md nem renderelhető a sablonból; a régi fájl változatlan maradt."
+      echo -e "  ${RED}HIBA:${NC} az AGENTS.md nem renderelhető a sablonból; a régi fájl változatlan maradt."
+    fi
+    if [ -f "$INSTALL_DIR/templates/SOUL.md.template" ]; then
+      [ -f "$INSTALL_DIR/SOUL.md" ] && cp "$INSTALL_DIR/SOUL.md" "$INSTALL_DIR/SOUL.md.backup-$(date +%Y%m%d-%H%M%S)"
+      if render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" SOUL.md.template)" "$INSTALL_DIR/SOUL.md"; then
+        echo -e "  ${GREEN}✓${NC} SOUL.md újrarenderelve a sablonból"
+      fi
     fi
   elif [ -f "$CLAUDE_MD" ]; then
+    _CHECK_MD="$AGENTS_MD"
+    [ -f "$_CHECK_MD" ] || _CHECK_MD="$CLAUDE_MD"
     KNOWN_IDS=" ${MAIN_AGENT_ID} ${BOT_NAME} "
     if [ -d "$INSTALL_DIR/agents" ]; then
       for d in "$INSTALL_DIR"/agents/*/; do
@@ -2080,11 +2259,11 @@ if [ "$RESEED_FLEET" = "1" ] || [ "$REGEN_CLAUDEMD" = "1" ]; then
       case " $UNKNOWN " in *" $tgt "*) continue ;; esac   # dedupe
       UNKNOWN="$UNKNOWN $tgt"
     done <<INNER_EOF
-$(grep -oE '"to"[[:space:]]*:[[:space:]]*"[a-z][a-z0-9_-]*"' "$CLAUDE_MD" 2>/dev/null | sed -E 's/.*"([a-z][a-z0-9_-]*)".*/\1/')
+$(grep -oE '"to"[[:space:]]*:[[:space:]]*"[a-z][a-z0-9_-]*"' "$_CHECK_MD" 2>/dev/null | sed -E 's/.*"([a-z][a-z0-9_-]*)".*/\1/')
 INNER_EOF
     if [ -n "$UNKNOWN" ]; then
-      echo -e "  ${ORANGE}⚠${NC} A fő CLAUDE.md olyan inter-agent címzett(ek)re hivatkozik ami NEM létezik ezen az installon:${UNKNOWN}"
-      echo -e "     Ez tipikusan egy régi sablon maradéka. Tisztítsd kézzel, vagy futtasd: ./update.sh --regen-claudemd"
+      echo -e "  ${ORANGE}⚠${NC} A fő AGENTS.md olyan inter-agent címzett(ek)re hivatkozik ami NEM létezik ezen az installon:${UNKNOWN}"
+      echo -e "     Ez tipikusan egy régi sablon maradéka. Tisztítsd kézzel, vagy futtasd: ./update.sh --regen-persona"
     fi
   fi
 fi
@@ -2361,7 +2540,7 @@ _unit_drift() {
     fi
     [ "$try" = "$main_id" ] && return 0
   done
-  for u in "${slug}-dashboard" "${slug}-channels"; do
+  for u in "${slug}-dashboard" "${slug}-channels" "${slug}-channel-coordinator"; do
     # Only enabled units are a promise; a deliberately disabled one is not drift.
     systemctl $scope is-enabled --quiet "$u" 2>/dev/null || continue
     systemctl $scope is-active --quiet "$u" 2>/dev/null || drift="${drift} ${u}"

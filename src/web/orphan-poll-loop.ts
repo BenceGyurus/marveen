@@ -31,9 +31,9 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { exactTmuxTarget } from '../tmux-target.js'
-import { resolveFromPath } from '../platform.js'
+import { makeLazyBinResolver } from '../platform.js'
 
-const TMUX = resolveFromPath('tmux')
+const tmuxBin = makeLazyBinResolver('tmux')
 
 export const ORPHAN_LOOP_MIN_AGE_MS = 20 * 60 * 1000
 export const ORPHAN_OUTPUT_QUIET_MS = 10 * 60 * 1000
@@ -191,7 +191,7 @@ export function claudePidOfPane(panePid: number, comm: (pid: number) => string |
 
 function defaultClaudePid(session: string): number | null {
   try {
-    const raw = execFileSync(TMUX, ['list-panes', '-t', exactTmuxTarget(session), '-F', '#{pane_pid}'], { timeout: 3000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] })
+    const raw = execFileSync(tmuxBin(), ['list-panes', '-t', exactTmuxTarget(session), '-F', '#{pane_pid}'], { timeout: 3000, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] })
     const pane = parseInt(raw.split('\n')[0]?.trim() ?? '', 10)
     if (!Number.isFinite(pane) || pane <= 1) return null
     return claudePidOfPane(pane, p => procStat(p)?.comm ?? null, p => procChildren(p).map(c => c.pid))

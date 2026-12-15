@@ -27,6 +27,7 @@ import { launchableInstallDefault } from './default-model-guard.js'
 import { isAgentRunning } from './agent-process.js'
 import { loadProfileTemplate } from './profiles.js'
 import { seedContextGuardForNewAgent } from './context-guard-store.js'
+import { getCliTypeForModel, ensureUniversalInstructionFiles } from '../cli-detector.js'
 
 /**
  * PICKERCLIKAPU923: refuse a Claude model the INSTALLED CLI is measured not to
@@ -35,6 +36,7 @@ import { seedContextGuardForNewAgent } from './context-guard-store.js'
  * so an operator who just upgraded the CLI is not blocked by a stale reading.
  */
 export async function refuseIfCliCannotLaunch(model: string): Promise<Record<string, unknown> | null> {
+  if (getCliTypeForModel(model) !== 'claude') return null
   const cli = await measureClaudeCliVersion({ fresh: true })
   if (!isModelUnsupportedByCli(model, cli.version)) return null
   const req = CLAUDE_MODEL_MIN_CLI[model.replace(/\[[^\]]*\]$/, '')]
@@ -371,7 +373,17 @@ export async function createAgentFromSpec(data: Record<string, unknown>, engine?
     if (templateWritten) personalityPendingDetail = detail
   }
 
-  if (engineConfig.engine === 'codex') syncCodexInstructions(agentDir(name))
+  if (engineConfig.engine === 'codex') {
+    syncCodexInstructions(agentDir(name))
+  } else if (getCliTypeForModel(model) !== 'claude') {
+    // Keep AGENTS.md canonical with GEMINI.md + CLAUDE.md symlinks for non-Claude CLI agents
+    // while keeping plain Claude agent dirs untouched (without an extra AGENTS.md).
+    try {
+      ensureUniversalInstructionFiles(agentDir(name), {
+        promoteExisting: !personaSkipped.some(s => s.file === 'CLAUDE.md'),
+      })
+    } catch { /* best-effort universal AGENTS.md / GEMINI.md sync */ }
+  }
 
   // A skip is never silent: besides the log line, the main agent hears which
   // files were left alone, because the HTTP caller may be long gone by the

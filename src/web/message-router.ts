@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { logger } from '../logger.js'
-import { MAIN_AGENT_ID, VOICE_TRANSCRIBE_INBOUND, APP_TZ } from '../config.js'
+import { MAIN_AGENT_ID, PROJECT_ROOT, VOICE_TRANSCRIBE_INBOUND, APP_TZ } from '../config.js'
+import { resolveConfiguredMainCliType } from '../cli-detector.js'
+import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { formatBacklogTimestamp } from './backlog-timestamp.js'
 import { resolveAgentChannelStateDir } from './voice-directive.js'
 import {
@@ -870,7 +872,9 @@ export async function runMessageRouterTick(): Promise<void> {
         logger.info({ agent }, 'message-router: delivery hold released')
       }
     }
-    const pending = selectTickWindow(localPending, MAX_MESSAGES_PER_TICK, MAIN_AGENT_ID)
+    const mainCli = resolveConfiguredMainCliType(PROJECT_ROOT)
+    const mainAgentUsesPull = mainCli === 'claude'
+    const pending = selectTickWindow(localPending, MAX_MESSAGES_PER_TICK, MAIN_AGENT_ID, { mainAgentPull: mainAgentUsesPull })
     // ---- update absent/present tracking for all receivers in this tick ----
     // Rebuild the stuck-detector's view of which agents are absent RIGHT NOW.
     // Shared across all messages to the same agent (one sessionExistsOnHost call
@@ -881,7 +885,9 @@ export async function runMessageRouterTick(): Promise<void> {
       // Pull-delivery receivers are excluded on purpose: they have no session
       // here, so probing for one would only feed the absent/stuck trackers a
       // permanent "absent" and invite a reconnect batch that can never fire.
-      if (m.to_agent !== MAIN_AGENT_ID && !readAgentPullDelivery(m.to_agent)) receiversInTick.add(m.to_agent)
+      // When MAIN_AGENT runs on a non-Claude CLI (codex/agy), there is no
+      // UserPromptSubmit drain hook, so route MAIN_AGENT via direct tmux injection.
+      if ((m.to_agent !== MAIN_AGENT_ID || !mainAgentUsesPull) && !readAgentPullDelivery(m.to_agent)) receiversInTick.add(m.to_agent)
     }
     const absentNow = new Set<string>()
     const presentNow = new Set<string>()
@@ -894,13 +900,14 @@ export async function runMessageRouterTick(): Promise<void> {
     // is classified from the same session list the spawns would have returned.
     withTmuxBatch(() => {
       for (const agent of receiversInTick) {
-        const host = readAgentRemoteHost(agent)
-        const session = agentSessionName(agent)
+        const isMain = agent === MAIN_AGENT_ID
+        const host = isMain ? null : readAgentRemoteHost(agent)
+        const session = isMain ? MAIN_CHANNELS_SESSION : agentSessionName(agent)
         const exists = sessionExistsOnHost(host, session)
         // Read once per receiver per tick, not once per message: the flag decides
         // the whole delivery path below and a per-message read would re-open the
         // same config file for every queued item.
-        agentSessionCache.set(agent, { host, session, exists, worksource: readAgentWorksourceChannel(agent) })
+        agentSessionCache.set(agent, { host, session, exists, worksource: isMain ? false : readAgentWorksourceChannel(agent) })
         if (exists) {
           presentNow.add(agent)
         } else {
@@ -1002,7 +1009,7 @@ export async function runMessageRouterTick(): Promise<void> {
       // The watcher does the same job correctly (double-capture-confirmed idle,
       // abort-on-busy send, stale-spell escalation, owner alert, hourly budget),
       // so the router simply leaves the row for the PULL path to claim.
-      if (isMainAgent) continue
+      if (isMainAgent && mainAgentUsesPull) continue
 
       // PULL-delivery agents (own machine, own scoped token, no session here)
       // skip the whole tmux path BEFORE any session lookup: there is nothing to
@@ -1026,7 +1033,7 @@ export async function runMessageRouterTick(): Promise<void> {
       // per unique receiver per tick). Fall back to a direct call for agents not
       // in the pending set (shouldn't happen, but safe).
       const cached = agentSessionCache.get(msg.to_agent)
-      const session = cached?.session ?? agentSessionName(msg.to_agent)
+      const session = isMainAgent ? MAIN_CHANNELS_SESSION : (cached?.session ?? agentSessionName(msg.to_agent))
       const host = isMainAgent ? null : cached?.host ?? readAgentRemoteHost(msg.to_agent)
       const sessionExists = cached?.exists ?? sessionExistsOnHost(host, session)
       // Opt-in queue delivery. EVERY tmux-shaped gate below is skipped for these
@@ -1123,7 +1130,10 @@ export async function runMessageRouterTick(): Promise<void> {
       // Card 3b00596e (review R1): a full check decides this recipient afresh. Only its final
       // "busy, will retry" re-memoizes it; the janitor history is kept in janitorTriedThisTick.
       busyThisTick.delete(msg.to_agent)
-      const paneNotReady = !worksourceServing && !(await isSessionReadyForPrompt(session, host))
+      let blockedBy: string | undefined
+      const paneNotReady = !worksourceServing && !(await (isMainAgent && !routerLoggedMisses.has(msg.id)
+        ? isSessionReadyForPrompt(session, host, { onBlocked: reason => { blockedBy = reason } })
+        : isSessionReadyForPrompt(session, host)))
       // UNBLOCKS925: the one named case besides STOP/urgent that may reach a busy pane: a row the main agent
       // flagged affects_current_work = 'unblocks'. It takes the urgent path below (same pane-hold check, same
       // last look before the first key), but sends a SHORT notice instead of the full text.
@@ -1256,7 +1266,9 @@ export async function runMessageRouterTick(): Promise<void> {
           continue // input cleared; deliver on the next tick
         }
         if (!routerLoggedMisses.has(msg.id)) {
-          logger.warn({ id: msg.id, to: msg.to_agent, session }, 'Agent message target session busy, will retry')
+          logger.warn({
+            id: msg.id, to: msg.to_agent, session, ...(isMainAgent ? { cli: mainCli, blockedBy } : {}),
+          }, 'Agent message target session busy, will retry')
           routerLoggedMisses.add(msg.id)
         }
         const janitorTried = janitorTriedThisTick.has(msg.to_agent) || ageMs > JANITOR_PARKED_MIN_AGE_MS
@@ -1441,7 +1453,8 @@ export async function runMessageRouterTick(): Promise<void> {
             : collectBatchMates(pending, msg, now, agentSessionCache)
           if (mates.items.length > 0) {
             const text = composeBatchInjection([{ prefix, wrapped }, ...mates.items], mates.remaining)
-            await sendPromptToSession(session, text, host)
+            const outcome = await sendPromptToSession(session, text, host)
+            if (outcome !== undefined && outcome !== 'sent') continue
             // The head row is marked delivered by the shared code below; the
             // mates are marked here and skipped by the loop via
             // batchedMsgIdsThisTick, exactly like the reconnect batch.
@@ -1478,9 +1491,11 @@ export async function runMessageRouterTick(): Promise<void> {
                 if (hold) noticeUrgentHold(msg, session, hold, urgentLabel, now, typed)
                 continue
               }
+              if (outcome !== undefined && outcome !== 'sent') continue
               logger.info({ id: msg.id, to: msg.to_agent, urgent: msg.urgent === 1, unblock: unblockPass }, 'message-router: urgent, STOP or unblock row sent without waiting for an idle pane')
             } else {
-              await sendPromptToSession(session, prefix + wrapped, host)
+              const outcome = await sendPromptToSession(session, prefix + wrapped, host)
+              if (outcome !== undefined && outcome !== 'sent') continue
             }
           }
         }
@@ -1493,7 +1508,7 @@ export async function runMessageRouterTick(): Promise<void> {
         // worksource path has its own ack), and only rows that carry an
         // envelope msg_id (channel-inbound has none to look for). Async and
         // fire-and-forget: it neither delays nor blocks this loop.
-        if (turnCheckSentAt != null && !isChannelInbound) {
+        if (turnCheckSentAt != null && !isChannelInbound && !isMainAgent) {
           scheduleDeliveryTurnCheck({ toAgent: msg.to_agent, msgIds: [msg.id, ...turnCheckIds], sentAtMs: turnCheckSentAt, host })
           scheduleDeliveryProgressCheck({ toAgent: msg.to_agent, msgIds: [msg.id, ...turnCheckIds], sentAtMs: turnCheckSentAt, host })
         }

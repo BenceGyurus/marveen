@@ -251,6 +251,12 @@ trap 'on_error $LINENO' ERR
 # into ~/.bashrc. The installer therefore believed auth was done, skipped the
 # token capture, and left the services with nothing.
 service_auth_present() {
+  if grep -qE '^MAIN_AGENT_MODEL=(codex|agy):' "$INSTALL_DIR/.env" 2>/dev/null; then
+    return 0
+  fi
+  if [ "${ORCH_CLI:-claude}" = "codex" ] || [ "${ORCH_CLI:-claude}" = "agy" ]; then
+    return 0
+  fi
   grep -qE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.+' "$INSTALL_DIR/.env" 2>/dev/null && return 0
   [ -s "$INSTALL_DIR/store/.claude-oauth-token" ] && return 0
   return 1
@@ -1143,7 +1149,268 @@ _install_bun() {
 # scripts/channels.sh and scripts/fix-avx.sh (a test pins the three together).
 CLAUDE_PIN="2.1.112"
 
-if _claude_runs; then
+# Fo orchestrator CLI valasztasa (Claude / Codex / Antigravity) -- auto-detektalassal es model-valasztassal
+_detect_cli_status() {
+  local cli="$1"
+  case "$cli" in
+    claude)
+      if _claude_runs 2>/dev/null || [ -x "$HOME/.local/bin/claude" ]; then return 0; fi
+      return 1
+      ;;
+    codex)
+      if command -v codex >/dev/null 2>&1 || [ -x "$HOME/.npm-global/bin/codex" ]; then return 0; fi
+      return 1
+      ;;
+    agy)
+      if command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ] || [ -x "$HOME/.antigravity/antigravity/bin/agy" ]; then return 0; fi
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+_discover_models_for_cli() {
+  local cli="$1"
+  python3 - "$cli" <<'PYEOF' 2>/dev/null || true
+import glob, json, os, re, shutil, subprocess, sys
+
+cli = sys.argv[1] if len(sys.argv) > 1 else 'claude'
+home = os.path.expanduser('~')
+models = []
+seen = set()
+
+def add_model(raw, prefix):
+    m = (raw or '').strip()
+    if not m:
+        return
+    low = m.lower()
+    for p in ('claude:', 'codex:', 'openai:', 'agy:', 'antigravity:'):
+        if low.startswith(p):
+            m = m[len(p):].strip()
+            break
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{1,100}', m):
+        return
+    full = f'{prefix}:{m}' if prefix != 'claude' else m
+    if full not in seen:
+        seen.add(full)
+        models.append(full)
+
+if cli == 'codex':
+    codex_home = os.environ.get('CODEX_HOME') or os.path.join(home, '.codex')
+    cfg = os.path.join(codex_home, 'config.toml')
+    if os.path.isfile(cfg):
+        try:
+            with open(cfg, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    m = re.match(r'^\s*model\s*=\s*["\']([^"\']+)["\']', line)
+                    if m:
+                        add_model(m.group(1), 'codex')
+        except Exception:
+            pass
+    for path in sorted(glob.glob(os.path.join(codex_home, 'models_cache*.json'))):
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                data = json.load(f)
+            arr = data.get('models') if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            for item in (arr or []):
+                if isinstance(item, dict):
+                    slug = item.get('slug') or item.get('id') or item.get('model')
+                    if isinstance(slug, str):
+                        add_model(slug, 'codex')
+                elif isinstance(item, str):
+                    add_model(item, 'codex')
+        except Exception:
+            pass
+    if not models:
+        for fallback in ('gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-max', 'o3', 'o4-mini'):
+            add_model(fallback, 'codex')
+elif cli == 'agy':
+    agy_settings = os.path.join(home, '.gemini', 'antigravity-cli', 'settings.json')
+    if os.path.isfile(agy_settings):
+        try:
+            with open(agy_settings, 'r', encoding='utf-8', errors='ignore') as f:
+                s = json.load(f)
+            if isinstance(s.get('model'), str):
+                add_model(s['model'], 'agy')
+        except Exception:
+            pass
+    agy_candidates = [
+        shutil.which('agy'),
+        os.path.join(home, '.local', 'bin', 'agy'),
+        os.path.join(home, '.antigravity', 'antigravity', 'bin', 'agy'),
+        '/opt/homebrew/bin/agy',
+        '/usr/local/bin/agy',
+    ]
+    agy_bin = next((p for p in agy_candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
+    if agy_bin:
+        try:
+            env = os.environ.copy()
+            env['PATH'] = os.path.dirname(agy_bin) + ':' + env.get('PATH', '')
+            proc = subprocess.run([agy_bin, 'models'], capture_output=True, timeout=15, text=True, env=env)
+            out = proc.stdout or ''
+            ansi_re = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+            for line in out.replace('\r', '\n').splitlines():
+                line = ansi_re.sub('', line).strip()
+                if not line or line.lower().startswith(('fetching', 'available', 'model', '---', 'name')):
+                    continue
+                m_tab = re.match(r'^([A-Za-z0-9][A-Za-z0-9._:-]*)(?:\t+|\s{2,})(.+?)\s*$', line)
+                if m_tab:
+                    add_model(m_tab.group(1), 'agy')
+                    continue
+                m_bullet = re.match(r'^[•*\-]\s+(.+?)\s+\(([A-Za-z0-9._:-]+)\)\s*$', line)
+                if m_bullet:
+                    add_model(m_bullet.group(2), 'agy')
+                    continue
+                tok = re.split(r'\s+', line)[0].strip('*-•:')
+                if tok:
+                    add_model(tok, 'agy')
+        except Exception:
+            pass
+    if not models:
+        for fallback in (
+            'gemini-4-hydrogen-medium',
+            'gemini-4-hydrogen-high',
+            'gemini-4-hydrogen-low',
+            'gemini-4-argon-medium',
+            'gemini-4-argon-high',
+            'gemini-3.8-flash-high',
+            'claude-opus-5-5-medium',
+            'claude-sonnet-5-5-medium',
+            'gpt-oss-120b-medium',
+        ):
+            add_model(fallback, 'agy')
+else:
+    if not models:
+        for fallback in ('claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5-20251001'):
+            add_model(fallback, 'claude')
+
+for m in models:
+    print(m)
+PYEOF
+}
+
+_has_claude=0; _detect_cli_status claude && _has_claude=1
+_has_codex=0; _detect_cli_status codex && _has_codex=1
+_has_agy=0; _detect_cli_status agy && _has_agy=1
+
+echo ""
+echo -e "  ${BOLD}Eszlelt AI agent CLI-k ezen a gepen:${NC}"
+[ "$_has_claude" = 1 ] && echo -e "    ${GREEN}✓${NC} Claude Code (claude)" || echo -e "    ${DIM}○${NC} Claude Code (claude) -- nincs telepitve"
+[ "$_has_codex" = 1 ]  && echo -e "    ${GREEN}✓${NC} OpenAI Codex CLI (codex)" || echo -e "    ${DIM}○${NC} OpenAI Codex CLI (codex) -- nincs telepitve"
+[ "$_has_agy" = 1 ]    && echo -e "    ${GREEN}✓${NC} Google Antigravity CLI (agy)" || echo -e "    ${DIM}○${NC} Google Antigravity CLI (agy) -- nincs telepitve"
+
+_default_orch_num=1
+if [ "$_has_claude" = 0 ]; then
+  if [ "$_has_codex" = 1 ]; then _default_orch_num=2
+  elif [ "$_has_agy" = 1 ]; then _default_orch_num=3
+  fi
+fi
+
+ORCH_CLI="${MARVEEN_ORCHESTRATOR:-}"
+ORCH_DEFAULT_MODEL="${MARVEEN_MAIN_MODEL:-}"
+if [ -z "$ORCH_CLI" ] && [ -f "$INSTALL_DIR/.env" ]; then
+  _env_main_model="$(grep -E '^MAIN_AGENT_MODEL=' "$INSTALL_DIR/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+  case "$_env_main_model" in
+    codex:*) ORCH_CLI="codex" ;;
+    agy:*)   ORCH_CLI="agy" ;;
+  esac
+fi
+if [ -z "$ORCH_CLI" ] && ! ni_on && [ -t 0 ]; then
+  echo ""
+  echo -e "  ${BOLD}Melyik AI CLI legyen a fo orchestrator (Marveen)?${NC}"
+  echo -e "    ${BOLD}1)${NC} Claude Code $([ "$_has_claude" = 1 ] && echo '[telepitve]' || echo '[telepitendo ha ezt valasztod]')"
+  echo -e "    ${BOLD}2)${NC} OpenAI Codex CLI (codex) $([ "$_has_codex" = 1 ] && echo '[telepitve]' || echo '[automatikusan telepiti]')"
+  echo -e "    ${BOLD}3)${NC} Google Antigravity CLI (agy) $([ "$_has_agy" = 1 ] && echo '[telepitve]' || echo '[kulon telepitendo]')"
+  read -rp "  Valasztas [${_default_orch_num}]: " _orch_choice
+  case "${_orch_choice:-$_default_orch_num}" in
+    2|codex|CODEX) ORCH_CLI="codex" ;;
+    3|agy|AGY|antigravity) ORCH_CLI="agy" ;;
+    *) ORCH_CLI="claude" ;;
+  esac
+fi
+ORCH_CLI="${ORCH_CLI:-claude}"
+case "$ORCH_CLI" in
+  codex)
+    if ! command -v codex >/dev/null 2>&1; then
+      echo -e "  OpenAI Codex CLI telepitese (@openai/codex)..."
+      ensure_global_npm_writable auto || true
+      if [ "${NPM_NEEDS_SUDO:-}" = "1" ]; then
+        sudo npm install -g @openai/codex </dev/null >/dev/null 2>&1 || true
+      else
+        npm install -g @openai/codex </dev/null >/dev/null 2>&1 || true
+      fi
+      hash -r
+    fi
+    if command -v codex >/dev/null 2>&1; then
+      ok "OpenAI Codex CLI elerheto: $(command -v codex)"
+    else
+      warn "A 'codex' CLI meg nincs a PATH-on. Telepites kesobb: npm install -g @openai/codex"
+    fi
+    ;;
+  agy|antigravity)
+    ORCH_CLI="agy"
+    if [ -x "$HOME/.antigravity/antigravity/bin/agy" ] || command -v agy >/dev/null 2>&1; then
+      ok "Google Antigravity CLI (agy) elerheto"
+    else
+      warn "Az 'agy' CLI meg nincs a PATH-on (~/.antigravity/antigravity/bin/agy). Telepitsd az Antigravity-t vagy add hozza a CLI-t."
+    fi
+    ;;
+  *)
+    ORCH_CLI="claude"
+    ;;
+esac
+
+if [ -z "$ORCH_DEFAULT_MODEL" ]; then
+  _discovered_models=()
+  while IFS= read -r _dm_line; do
+    [ -n "$_dm_line" ] && _discovered_models+=("$_dm_line")
+  done < <(_discover_models_for_cli "$ORCH_CLI")
+  if [ "${#_discovered_models[@]}" -eq 0 ]; then
+    case "$ORCH_CLI" in
+      codex) _discovered_models=("codex:gpt-5.4") ;;
+      agy)   _discovered_models=("agy:gemini-4-hydrogen-medium") ;;
+      *)     _discovered_models=("claude-sonnet-4-6" "claude-opus-4-6") ;;
+    esac
+  fi
+  if ! ni_on && [ -t 0 ]; then
+    echo ""
+    echo -e "  ${BOLD}Elerheto modellek (${ORCH_CLI} orchestratorhoz):${NC}"
+    _mi=1
+    for _m in "${_discovered_models[@]}"; do
+      if [ "$_mi" = 1 ]; then
+        echo -e "    ${BOLD}${_mi})${NC} $_m (alapertelmezett)"
+      else
+        echo -e "    ${BOLD}${_mi})${NC} $_m"
+      fi
+      _mi=$((_mi + 1))
+    done
+    read -rp "  Valassz model sorszamot vagy irj be sajat model ID-t [1]: " _model_pick
+    if [ -z "$_model_pick" ]; then
+      ORCH_DEFAULT_MODEL="${_discovered_models[0]}"
+    elif printf '%s' "$_model_pick" | grep -Eq '^[0-9]+$' && [ "$_model_pick" -ge 1 ] && [ "$_model_pick" -le "${#_discovered_models[@]}" ]; then
+      ORCH_DEFAULT_MODEL="${_discovered_models[$((_model_pick - 1))]}"
+    else
+      if [ "$ORCH_CLI" != "claude" ] && ! printf '%s' "$_model_pick" | grep -Eq '^(codex|openai|agy|antigravity|claude):'; then
+        ORCH_DEFAULT_MODEL="${ORCH_CLI}:${_model_pick}"
+      else
+        ORCH_DEFAULT_MODEL="$_model_pick"
+      fi
+    fi
+  else
+    ORCH_DEFAULT_MODEL="${_discovered_models[0]}"
+  fi
+fi
+if [ -z "$ORCH_DEFAULT_MODEL" ]; then
+  case "$ORCH_CLI" in
+    agy) ORCH_DEFAULT_MODEL="agy:gemini-4-hydrogen-medium" ;;
+    codex) ORCH_DEFAULT_MODEL="codex:gpt-5.4" ;;
+    *) ORCH_DEFAULT_MODEL="claude-sonnet-4-6" ;;
+  esac
+fi
+
+if [ "$ORCH_CLI" != "claude" ]; then
+  ok "Fo orchestrator mod: $ORCH_CLI ($ORCH_DEFAULT_MODEL) -- Claude Code telepites opcionalis"
+elif _claude_runs; then
   ok "claude mar telepitve es fut: $(claude --version 2>/dev/null || echo 'ok')"
 else
   # Present on PATH but did not launch (the probe above failed while the
@@ -1584,7 +1851,7 @@ probe_telegram_token() {
   return 0
 }
 
-BOT_TOKEN=""
+BOT_TOKEN="${MARVEEN_TELEGRAM_BOT_TOKEN:-}"
 SLACK_BOT_TOKEN=""
 SLACK_APP_TOKEN=""
 DISCORD_BOT_TOKEN=""
@@ -1600,18 +1867,38 @@ _teams_uuid() { printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9
 _teams_tty() { [ -t 0 ]; } # a terminal on stdin: only there is echo switched off
 
 if [ "$CHANNEL_PROVIDER" = "telegram" ]; then
-  echo ""
-  echo -e "${DIM}  Az AI asszisztensed Telegramon kommunikal veled.${NC}"
-  echo -e "${DIM}  1. Nyisd meg a @BotFather-t a Telegramban${NC}"
-  echo -e "${DIM}  2. Ird be: /newbot${NC}"
-  echo -e "${DIM}  3. Adj nevet a botodnak${NC}"
-  echo -e "${DIM}  4. Masold ide a kapott tokent:${NC}"
-  echo ""
-  _secret_echo_off
-  ni_answer BOT_TOKEN file MARVEEN_TELEGRAM_TOKEN_FILE ||
-  read -rp "$(_t prompt_telegram_token)" BOT_TOKEN
-  _secret_echo_on
+  if [ -z "$BOT_TOKEN" ]; then
+    echo ""
+    echo -e "${DIM}  Az AI asszisztensed Telegramon kommunikal veled.${NC}"
+    echo -e "${DIM}  1. Nyisd meg a @BotFather-t a Telegramban${NC}"
+    echo -e "${DIM}  2. Ird be: /newbot${NC}"
+    echo -e "${DIM}  3. Adj nevet a botodnak${NC}"
+    echo -e "${DIM}  4. Masold ide a kapott tokent:${NC}"
+    echo ""
+    _secret_echo_off
+    ni_answer BOT_TOKEN file MARVEEN_TELEGRAM_TOKEN_FILE ||
+    read -rp "$(_t prompt_telegram_token)" BOT_TOKEN
+    _secret_echo_on
+  fi
   probe_telegram_token "$BOT_TOKEN"
+  if [ -n "$BOT_TOKEN" ]; then
+    _input_chat_id="${MARVEEN_ALLOWED_CHAT_ID:-}"
+    if [ -z "$_input_chat_id" ] && ! ni_on && [ -t 0 ]; then
+      echo ""
+      echo -e "${DIM}  Opcionalis: add meg a sajat Telegram Chat ID-dat (pl. @userinfobot-tol),${NC}"
+      echo -e "${DIM}  hogy azonnal engedelyezve legyen parosito kod nelkul (Enter = kesobbi parositas).${NC}"
+      read -rp "  Telegram Chat ID (opcionalis): " _input_chat_id
+    fi
+    _input_chat_id="$(printf '%s' "$_input_chat_id" | tr -d '[:space:]')"
+    if [ -n "$_input_chat_id" ]; then
+      if printf '%s' "$_input_chat_id" | grep -Eq '^[A-Za-z0-9_-]{1,64}$'; then
+        CHAT_ID="$_input_chat_id"
+        ok "Telegram Chat ID beallitva (allowlist): $CHAT_ID"
+      else
+        warn "Ervenytelen Chat ID formatum: $_input_chat_id (kihagyva, kesobb a UI-n hozzaadhato)"
+      fi
+    fi
+  fi
 elif [ "$CHANNEL_PROVIDER" = "discord" ]; then
   echo ""
   echo -e "${DIM}  Az AI asszisztensed Discordon kommunikal veled.${NC}"
@@ -1811,6 +2098,9 @@ if [ -d "$INSTALL_DIR/dist" ]; then
   _built_commit="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$_built_commit" ] && printf '%s\n' "$_built_commit" > "$INSTALL_DIR/dist/.built-commit"
 fi
+if [ "${ORCH_CLI:-claude}" != "claude" ] && [ -f "$INSTALL_DIR/dist/cli-detector.js" ]; then
+  node -e "import(process.argv[1]).then(m=>m.prepareWorkspaceForCli(process.argv[2], process.argv[3]))" "$INSTALL_DIR/dist/cli-detector.js" "$INSTALL_DIR" "$ORCH_CLI" 2>/dev/null || true
+fi
 
 mkdir -p "$INSTALL_DIR/store"
 mkdir -p "$INSTALL_DIR/agents"
@@ -1887,6 +2177,9 @@ env_merge_key BRAND_NAME "${BRAND_NAME}"
 env_merge_key MAIN_AGENT_ID "${MAIN_AGENT_ID}"
 env_merge_key SERVICE_ID "${SERVICE_ID}"
 env_merge_key WEB_PORT "${WEB_PORT:-3420}"
+if [ -n "${ORCH_DEFAULT_MODEL:-}" ]; then
+  env_merge_key MAIN_AGENT_MODEL "${ORCH_DEFAULT_MODEL}"
+fi
 # The fleet's own guards alert under their OWN names: the prod-tree guard
 # (scripts/install-prod-tree-guard-hook.sh) and the channels.sh shared-root
 # guard. The message route accepts a sender only if it is a registered agent,
@@ -1991,7 +2284,10 @@ if [ -z "$_svc_token" ]; then
 fi
 _svc_apikey="$(grep -E '^ANTHROPIC_API_KEY=' "$INSTALL_DIR/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)"
 
-if ! service_auth_present; then
+if [ "${ORCH_CLI:-claude}" = "codex" ] || [ "${ORCH_CLI:-claude}" = "agy" ] || grep -qE '^MAIN_AGENT_MODEL=(codex|agy):' "$INSTALL_DIR/.env" 2>/dev/null; then
+  INSTALL_AUTH_STATE="OK"
+  ok "Fo orchestrator ($ORCH_CLI) aktivalva -- Claude hitelesitesi proba kihagyva"
+elif ! service_auth_present; then
   INSTALL_AUTH_STATE="BROKEN"
 else
   # Probe the way a SERVICE will run: an isolated config dir (so ~/.claude and
@@ -2056,23 +2352,24 @@ esac
 [ -f "$INSTALL_DIR/scripts/lib/seed-refresh.sh" ] && . "$INSTALL_DIR/scripts/lib/seed-refresh.sh"
 command -v render_persona_file >/dev/null 2>&1 || fail "scripts/lib/seed-refresh.sh is missing: the install tree is incomplete"
 
-# CLAUDE.md generalasa template-bol
+# Univerzalis AGENTS.md generalasa template-bol + GEMINI.md / CLAUDE.md szinkron (minden agent CLI-hez)
 if [ -f "$INSTALL_DIR/templates/CLAUDE.md.template" ]; then
   # PERSONARENDERLITERAL1108: the shared literal render, through a temp file (the target is never truncated)
   RENDER_CHAT_ID="$CHAT_ID" RENDER_TIMEZONE="$(. "$INSTALL_DIR/scripts/lib/install-tz.sh"; z="$(install_tz "$INSTALL_DIR")"; printf '%s' "${z:-UTC}")" \
-    render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" CLAUDE.md.template decide)" "$INSTALL_DIR/CLAUDE.md" \
-    || fail "CLAUDE.md could not be rendered from its template; nothing was written"
-  ok "CLAUDE.md generalva"
+    render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" CLAUDE.md.template decide)" "$INSTALL_DIR/AGENTS.md" \
+    || fail "AGENTS.md could not be rendered from its template; nothing was written"
+  [ -f "$INSTALL_DIR/scripts/lib/persona-template.sh" ] && (. "$INSTALL_DIR/scripts/lib/persona-template.sh"; sync_universal_instruction_files "$INSTALL_DIR")
+  ok "AGENTS.md generalva (+ GEMINI.md, CLAUDE.md link)"
 else
-  warn "CLAUDE.md.template nem talalhato, CLAUDE.md nem generalhato"
+  warn "CLAUDE.md.template nem talalhato, AGENTS.md nem generalhato"
 fi
 
 # SOUL.md generalasa template-bol (personality definition for the main agent).
-if [ -f "$INSTALL_DIR/templates/SOUL.md.template" ] && [ ! -f "$INSTALL_DIR/SOUL.md" ]; then
+if [ -f "$INSTALL_DIR/templates/SOUL.md.template" ] && [ ! -s "$INSTALL_DIR/SOUL.md" ]; then
   render_persona_file "$(. "$INSTALL_DIR/scripts/lib/persona-template.sh"; persona_template "$INSTALL_DIR" SOUL.md.template decide)" "$INSTALL_DIR/SOUL.md" \
     || fail "SOUL.md could not be rendered from its template; nothing was written"
   ok "SOUL.md generalva"
-elif [ ! -f "$INSTALL_DIR/templates/SOUL.md.template" ] && [ ! -f "$INSTALL_DIR/SOUL.md" ]; then
+elif [ ! -f "$INSTALL_DIR/templates/SOUL.md.template" ] && [ ! -s "$INSTALL_DIR/SOUL.md" ]; then
   warn "SOUL.md.template nem talalhato, SOUL.md nem generalhato"
 fi
 
@@ -2213,7 +2510,17 @@ CHANNEL_DIR="$HOME/.claude/channels/$CHANNEL_PROVIDER"
 if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "$BOT_TOKEN" ]; then
   (umask 077 && echo "TELEGRAM_BOT_TOKEN=$BOT_TOKEN" >"$CHANNEL_DIR/.env")
   chmod 600 "$CHANNEL_DIR/.env"
-  cat >"$CHANNEL_DIR/access.json" <<ACCESSEOF
+  if [ "${CHAT_ID:-0}" != "0" ] && [ -n "${CHAT_ID:-}" ]; then
+    cat >"$CHANNEL_DIR/access.json" <<ACCESSEOF
+{
+  "dmPolicy": "allowlist",
+  "allowFrom": ["${CHAT_ID}"],
+  "groups": {},
+  "pending": {}
+}
+ACCESSEOF
+  else
+    cat >"$CHANNEL_DIR/access.json" <<ACCESSEOF
 {
   "dmPolicy": "pairing",
   "allowFrom": [],
@@ -2221,6 +2528,12 @@ if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "$BOT_TOKEN" ]; then
   "pending": {}
 }
 ACCESSEOF
+  fi
+  if [ -d "$INSTALL_DIR/.claude/channels/$CHANNEL_PROVIDER" ]; then
+    cp -f "$CHANNEL_DIR/.env" "$INSTALL_DIR/.claude/channels/$CHANNEL_PROVIDER/.env" 2>/dev/null || true
+    chmod 600 "$INSTALL_DIR/.claude/channels/$CHANNEL_PROVIDER/.env" 2>/dev/null || true
+    cp -f "$CHANNEL_DIR/access.json" "$INSTALL_DIR/.claude/channels/$CHANNEL_PROVIDER/access.json" 2>/dev/null || true
+  fi
   ok "$(_t linux.tg_channel_configured)"
 elif [ "$CHANNEL_PROVIDER" = "slack" ] && [ -n "$SLACK_BOT_TOKEN" ]; then
   (umask 077 && cat >"$CHANNEL_DIR/.env" <<SLACKENVEOF
@@ -2350,8 +2663,8 @@ else
   PLUGIN_SHORT="slack-channel"
 fi
 
-if [ -z "$PLUGIN_ID" ]; then
-  :
+if [ -z "$PLUGIN_ID" ] || ! command -v claude >/dev/null 2>&1; then
+  [ -n "$PLUGIN_ID" ] && echo -e "  ${DIM}claude CLI nincs telepitve -- ${CHANNEL_PROVIDER} Claude plugin kihagyva (channel-coordinator + MCP aktiv)${NC}"
 else
 echo -e "  ${CHANNEL_PROVIDER} plugin telepites..."
 claude plugin marketplace add "$PLUGIN_MARKETPLACE" 2>/dev/null || true
@@ -2428,6 +2741,9 @@ if [ -d "$SEED_SKILLS_DIR" ]; then
   if [ "$SEED_NEW" -gt 0 ] || [ "$SEED_SKIP" -gt 0 ]; then
     ok "Seed skills: ${SEED_NEW} uj, ${SEED_SKIP} kihagyva (mar letezik)"
   fi
+fi
+if [ -f "$INSTALL_DIR/scripts/lib/main-cli-type.sh" ]; then
+  (. "$INSTALL_DIR/scripts/lib/main-cli-type.sh"; sync_universal_skills_dirs "$SKILLS_DIR")
 fi
 
 INSTALL_STEP="ollama-whisper"
@@ -2665,6 +2981,7 @@ NODE_PATH="$(which node)"
 # the unit name and the session name are independent.
 DASH_UNIT="${SERVICE_ID}-dashboard"
 CHAN_UNIT="${SERVICE_ID}-channels"
+COORD_UNIT="${SERVICE_ID}-channel-coordinator"
 MORN_UNIT="${SERVICE_ID}-morning"
 KEEPALIVE_UNIT="${SERVICE_ID}-channel-keepalive-probe"
 INBOX_OBSERVER_UNIT="${SERVICE_ID}-main-inbox-observer"
@@ -2712,7 +3029,7 @@ RestartSec=5
 LimitNOFILE=16384
 StandardOutput=append:$INSTALL_DIR/store/dashboard.log
 StandardError=append:$INSTALL_DIR/store/dashboard.error.log
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 ${TZ_LINE}
 
@@ -2759,11 +3076,37 @@ Restart=always
 RestartSec=10
 StandardOutput=append:$INSTALL_DIR/store/channels.log
 StandardError=append:$INSTALL_DIR/store/channels.error.log
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 Environment=USER=$USER
 Environment=TERM=xterm-256color
 Environment=LANG=${LANG:-en_US.UTF-8}
+${TZ_LINE}
+
+[Install]
+WantedBy=default.target
+EOF
+
+# ${COORD_UNIT}.service (Telegram inbound coordinator: primary for codex/agy, silent backfill for claude)
+cat >"$SYSTEMD_DIR/${COORD_UNIT}.service" <<EOF
+[Unit]
+Description=${BOT_NAME} Channel Coordinator (telegram)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=$INSTALL_DIR
+ExecStartPre=$INSTALL_DIR/scripts/ensure-native-modules.sh
+ExecStart=$NODE_PATH $INSTALL_DIR/dist/channel-coordinator.js
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:$INSTALL_DIR/store/channel-coordinator.log
+StandardError=append:$INSTALL_DIR/store/channel-coordinator.error.log
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=$HOME
+Environment=USER=$USER
 ${TZ_LINE}
 
 [Install]
@@ -2779,7 +3122,7 @@ Description=${BOT_NAME} Reggeli Napindito
 Type=oneshot
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/scripts/morning-briefing.sh
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 ${TZ_LINE}
 EOF
@@ -2846,7 +3189,7 @@ Description=${BOT_NAME} token-free idle-path channel keepalive probe
 Type=oneshot
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/scripts/channel-keepalive-probe.sh
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 ${TZ_LINE}
 StandardOutput=append:$INSTALL_DIR/store/channel-keepalive-probe.log
@@ -2887,7 +3230,7 @@ Description=${BOT_NAME} out-of-process observer of the main agent's inbox queue
 Type=oneshot
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/scripts/main-inbox-observer.sh
-Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$HOME/.local/bin:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=$HOME
 ${TZ_LINE}
 StandardOutput=append:$INSTALL_DIR/store/main-inbox-observer.log
@@ -3028,6 +3371,9 @@ if pidof systemd >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; the
     echo -e "  ${DIM}    ${KEEPALIVE_UNIT}.timer ${INBOX_OBSERVER_UNIT}.timer ${SERVICE_ID}-host-watchdog.service${NC}"
   fi
   systemctl --user start "${DASH_UNIT}" "${CHAN_UNIT}" 2>/dev/null || true
+  if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "${BOT_TOKEN:-}" ]; then
+    systemctl --user enable --now "${COORD_UNIT}.service" 2>/dev/null || true
+  fi
   sleep 2
   for svc in "${DASH_UNIT}" "${CHAN_UNIT}"; do
     if systemctl --user is-active --quiet "$svc" 2>/dev/null; then
@@ -3080,6 +3426,14 @@ else
   else
     echo -e "  ${RED}✗${NC} Channels nem indult el -- log: $INSTALL_DIR/store/channels.log"
     SVCFAIL=1
+  fi
+  if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "${BOT_TOKEN:-}" ]; then
+    if kill -0 "$(cat "$INSTALL_DIR/store/channel-coordinator.pid" 2>/dev/null)" 2>/dev/null; then
+      ok "Channel coordinator fut (nohup, pid $(cat "$INSTALL_DIR/store/channel-coordinator.pid"))"
+    else
+      echo -e "  ${RED}✗${NC} Channel coordinator nem indult el -- log: $INSTALL_DIR/store/channel-coordinator.log"
+      SVCFAIL=1
+    fi
   fi
   echo -e "  ${DIM}Ujrainditas kesobb: ./scripts/start.sh${NC}"
   if [ "$IS_WSL" = "true" ]; then
@@ -3170,6 +3524,9 @@ if { [ "$CHANNEL_PROVIDER" = "telegram" ] || [ "$CHANNEL_PROVIDER" = "teams" ]; 
   echo -e "  ${DIM}Utana: source ~/.bashrc && ./scripts/start.sh${NC}"
 fi
 PLUGIN_CHECK_PATTERN="${CHANNEL_PROVIDER}"
+if [ "$CHANNEL_PROVIDER" != "gromzo" ] && ! command -v claude >/dev/null 2>&1; then
+  ok "Nem Claude orchestrator / claude CLI hianyzik -- channel-coordinator + MCP aktiv"
+else
 if [ "$CHANNEL_PROVIDER" = "gromzo" ]; then
   ok "Gromzo: a csatorna-plugint a Bridge Gromzo-lepese ellenorzi"
 elif ! claude plugin list 2>/dev/null | grep -q "$PLUGIN_CHECK_PATTERN"; then
@@ -3178,6 +3535,7 @@ elif ! claude plugin list 2>/dev/null | grep -q "$PLUGIN_CHECK_PATTERN"; then
   echo -e "  ${DIM}Utana: systemctl --user restart ${CHAN_UNIT}${NC}"
 else
   ok "${CHANNEL_PROVIDER} plugin ellenorizve"
+fi
 fi
 
 # INSTPAIRPATH930: the access.json the pairing must read AND write. channels.sh moves the
@@ -3194,7 +3552,10 @@ _pairing_access_file() {
 # Channel pairing (Telegram only; Slack uses OAuth / App install)
 # ─────────────────────────────────────────────
 # INSTNONINTER1118: --non-interactive skips it (no one types a code); the end of the run says so.
-if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "$BOT_TOKEN" ] && ! ni_on; then
+if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "$BOT_TOKEN" ] && [ "${CHAT_ID:-0}" != "0" ] && ! ni_on; then
+  echo ""
+  ok "Telegram Chat ID ($CHAT_ID) mar engedelyezve (allowlist) -- kezi parositas nem szukseges."
+elif [ "$CHANNEL_PROVIDER" = "telegram" ] && [ -n "$BOT_TOKEN" ] && ! ni_on; then
   echo ""
   echo -e "${BOLD}Telegram parositas${NC}"
 
@@ -3309,7 +3670,11 @@ with open('$ACCESS_FILE', 'w') as f:
       fi
     else
       echo -e "  ${DIM}Rendben, kesobb is parosithatsz.${NC}"
-      echo -e "  ${DIM}Futtasd: claude, majd /telegram:access pair AKOD${NC}"
+      if [ "${ORCH_CLI:-claude}" = "claude" ]; then
+        echo -e "  ${DIM}Futtasd: claude, majd /telegram:access pair AKOD${NC}"
+      else
+        echo -e "  ${DIM}Add meg a Chat ID-dat a Dashboardon: Ugynokok -> Marveen -> Csatorna${NC}"
+      fi
     fi
   fi
 fi

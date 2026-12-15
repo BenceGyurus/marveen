@@ -391,6 +391,8 @@ const BUSY_INDICATORS: RegExp[] = [
     String.raw`^\s*\S \S+… \(running [A-Za-z]+ hooks(?:…|\.\.\.)\s*\d+/\d+\s*·\s*${TURN_ELAPSED}(?=\s*[·)])`,
     'm',
   ),
+  // Antigravity (agy) live turn spinner: "⣷  Generating..." / "Thinking..." above the input box
+  /^\s*[\u2800-\u28ff]\s+(?:Generating|Thinking|Working|Running)\.\.\./m,
 ]
 
 // `esc to interrupt` is a footer-region-only busy signal: Claude Code
@@ -526,6 +528,8 @@ function codexStatusAboveComposer(pane: string): boolean {
 }
 
 const BUSY_ESC_TO_INTERRUPT_RX = /\besc to interrupt\b/
+// Antigravity (agy) busy footer: "esc to cancel    auto · Gemini 2.5 Flash · high"
+const BUSY_AGY_FOOTER_RX = /^\s*esc to cancel\s{2,}(?:auto|manual|plan)\s*·\s*\S/im
 const LIVE_FOOTER_REGION_LINES = 5
 
 /**
@@ -1032,8 +1036,8 @@ export function detectsBlockingMenu(pane: string): boolean {
   }
   const lines = pane.split('\n')
   const footerRegion = liveTailRegion(lines, MENU_FOOTER_REGION_LINES)
-  if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion)) return false
-  if (hasIdleFooter(lines)) return false
+  if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion) || BUSY_AGY_FOOTER_RX.test(footerRegion)) return false
+  if (hasIdleFooter(lines) || detectAltCliInput(lines) !== null) return false
   // A held cross-session message is a QUESTION for a person, not a stray
   // modal: Escape there is not a neutral "back" -- it may decline the message
   // and tell the sender so (the dialog's Deny: "drop it and tell the sender it
@@ -1339,7 +1343,7 @@ const FIRST_RUN_GATES: Array<{ kind: FirstRunGateKind; rx: RegExp }> = [
   // merely skip the answer (answerFirstRunGates reports 'unchanged'), it hands
   // the pane to the GENERIC blocking-menu recovery, which sends Escape -- and
   // on this dialog Escape IS "No, exit". A fresh install quit on startup.
-  { kind: 'trust', rx: /Do you trust the files in this folder\?|Yes, I trust this folder/ },
+  { kind: 'trust', rx: /Do you trust the files in this folder\?|Do you trust the contents of this project\?|Trust this folder\?|Yes, I trust this folder/ },
   { kind: 'bypass-permissions', rx: /Bypass Permissions mode/ },
   { kind: 'login', rx: /Select login method/ },
   { kind: 'theme', rx: /Choose the text style/ },
@@ -1434,7 +1438,10 @@ export function devChannelsAcceptKeys(pane: string): string[] | null {
 export function firstRunAcceptKeys(pane: string): string[] | null {
   if (!pane || !pane.trim()) return null
   const lines = pane.split('\n')
-  const cursorIdx = lines.findIndex(l => l.includes(CURSOR_GLYPH))
+  let cursorIdx = lines.findIndex(l => l.includes(CURSOR_GLYPH))
+  if (cursorIdx < 0) {
+    cursorIdx = lines.findIndex(l => /^(?:\s*│)?\s*[>\u203a]\s+(?:Yes\b|No\b|\d+\.)/i.test(l))
+  }
   if (cursorIdx < 0) return null
 
   // The options are the contiguous run of non-blank lines around the cursor.
@@ -1446,14 +1453,19 @@ export function firstRunAcceptKeys(pane: string): string[] | null {
   while (last < lines.length - 1 && lines[last + 1].trim() !== '') last++
   const block = lines.slice(first, last + 1)
 
-  // The target is the option that accepts. Match on "yes" and exclude the
-  // refusal explicitly, so a future "Yes, exit"-shaped wording cannot be
-  // mistaken for consent.
-  const yesIdx = block.findIndex(l => /\byes\b/i.test(l) && !/\bno,\s*exit\b/i.test(l))
+  // The target is the option that accepts. Match on "yes" (or Antigravity's
+  // "1. Trust folder" / Codex's "1. Trust and continue") and exclude the refusal
+  // explicitly, so a future "Yes, exit"-shaped wording cannot be mistaken for consent.
+  const isAcceptOption = (l: string) =>
+    (/\byes\b/i.test(l) || /\b1\.\s*Trust folder\b/i.test(l) || /\b1\.\s*Trust and continue\b/i.test(l)) &&
+    !/\bno,\s*exit\b/i.test(l) &&
+    !/\bdon't trust\b/i.test(l) &&
+    !/\bBack to Agent Command Center\b/i.test(l)
+  const yesIdx = block.findIndex(isAcceptOption)
   if (yesIdx < 0) return null
   // Ambiguity is a reason to stop, not to guess: two "yes"-looking rows mean
   // the layout is not what this function models.
-  if (block.filter(l => /\byes\b/i.test(l) && !/\bno,\s*exit\b/i.test(l)).length !== 1) return null
+  if (block.filter(isAcceptOption).length !== 1) return null
 
   const delta = yesIdx - (cursorIdx - first)
   const move = delta === 0 ? [] : Array.from({ length: Math.abs(delta) }, () => (delta > 0 ? 'Down' : 'Up'))
@@ -1472,8 +1484,8 @@ export function detectsFirstRunGate(pane: string): FirstRunGateKind | null {
     if (rx.test(busyRegion)) return null
   }
   const footerRegion = liveTailRegion(lines, LIVE_FOOTER_REGION_LINES)
-  if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion)) return null
-  if (hasIdleFooter(lines)) return null
+  if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion) || BUSY_AGY_FOOTER_RX.test(footerRegion)) return null
+  if (hasIdleFooter(lines) || detectAltCliInput(lines) !== null) return null
   for (const g of FIRST_RUN_GATES) {
     if (!g.rx.test(pane)) continue
     // The welcome banner also heads the NORMAL fresh-session layout (logo +
@@ -1865,6 +1877,10 @@ export function detectPaneState(
 
   const paneLines = pane.split('\n')
 
+  // Deterministic status marker emitted by headless (non-tmux) codex/agy agents.
+  const headlessMatch = /^\[marveen-headless:(busy|idle)\b/m.exec(liveTailRegion(paneLines, 5))
+  if (headlessMatch) return headlessMatch[1] as PaneState
+
   // Spinner / token-counter busy signals, scoped to the live bottom region.
   // Whole-pane scanning let a completed turn's stale token-counter line pin
   // an idle session busy (see BUSY_LIVE_REGION_LINES).
@@ -1887,7 +1903,7 @@ export function detectPaneState(
   // (e.g. in a watchdog report or a log analysis) permanently classify
   // an idle session as busy.
   const footerRegion = liveTailRegion(paneLines, LIVE_FOOTER_REGION_LINES)
-  if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion)) return 'busy'
+  if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion) || BUSY_AGY_FOOTER_RX.test(footerRegion)) return 'busy'
   const lastLine = footerRegion.slice(footerRegion.lastIndexOf('\n') + 1)
   if (BUSY_ESC_CLIPPED_RX.test(lastLine) && FOOTER_TRUNCATED_RX.test(lastLine)) return 'busy'
 
@@ -1901,6 +1917,17 @@ export function detectPaneState(
   // below. A placeholder must read 'busy' so the scheduler/router/keepalive
   // defer rather than pile a second prompt on.
   if (detectsPastePlaceholder(pane)) return 'busy'
+
+  // Antigravity (agy) and legacy OpenAI Codex (without Codex 0.172+ idle hint footer) TUI input-box check.
+  // When Codex 0.172/0.174's `← for agents · ? for shortcuts` footer is present, hasIdleFooter() is true
+  // and upstream's composer + dim-ghost checks below remain authoritative.
+  const alt = detectAltCliInput(paneLines)
+  if (alt !== null) {
+    if (alt.booting) return 'unknown'
+    if (alt.busy) return 'busy'
+    if (alt.parked) return opts.mergeTypingAsBusy ? 'busy' : 'typing'
+    return 'idle'
+  }
 
   // The chevron prompt and context footer are also used by terminal agents
   // without Claude's framed input box. Keep delivery independent of engine.
@@ -2078,8 +2105,142 @@ function liveInputBoxBounds(lines: string[]): InputBoxBounds | null {
   return { topSep, bottomSep }
 }
 
+// Antigravity (agy) and legacy OpenAI Codex (codex) TUI input-box detector.
+// - agy frames its `>` input box between two BOX_SEP_RX rules with a footer line
+//   carrying `<mode> · <Model>` (`auto · Gemini 2.5 Flash · high`) below the bottom rule.
+//   Its initial placeholder is `> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`.
+// - legacy codex (pre-0.172 without `← for agents · ? for shortcuts`) renders a `›` (\u203a)
+//   prompt line above its model/path status footer (`gpt-5.4 · 100% left · /path/to/dir`).
+//   Codex 0.172/0.174 panes that include `← for agents · ? for shortcuts` yield null here so
+//   upstream's framed/unframed composer and dim-ghost logic handle them without interference.
+const AGY_FOOTER_RX = /^\s*(?:(?:\? for shortcuts\s+)?(?:auto|manual|plan|agent(?:\s*\([^)]+\))?)\s*·\s*\S|\? for shortcuts\s{2,}(?:Gemini|Claude|GPT|auto|manual|plan)\b|(?:.*\S\s*·\s*)?(?:Gemini|Claude|GPT|gemini-|gpt-)[^·]*·\s*\? for shortcuts\b)/i
+const AGY_PLACEHOLDER_RX = /^\s*[>\u276F]\s*(?:(?:Auto|Manual|Plan) mode:.*\(shift\+tab to cycle\)|Type your message.*|Ask anything.*)$/i
+const CODEX_PROMPT_RX = /^\s*\u203a(?:\s|$)/
+const CODEX_PLACEHOLDER_RX = /^\s*\u203a(?:\s*(?:Ask Codex to do anything|Write tests for @filename|Explain this codebase|Find and fix a bug in @filename|Summarize recent commits))?\s*$/
+const CODEX_MODEL_STATUS_RX = /^\s+\S[\w.\s%-]*·[\w.\s%·-]*\s*(?:~\/|\/|[A-Za-z]:\\)/
+const CODEX_QUEUE_HINT_RX = /^\s+tab to queue message\b/
+const CODEX_LIVE_BUSY_LINE_RX = /^\s*[•·]\s*[^\n]*\([^\n)]*\besc to interrupt\b/
+
+function detectAltCliInput(lines: string[]): { cli: 'agy' | 'codex'; box: string; parked: boolean; busy?: boolean; booting?: boolean } | null {
+  let last = lines.length - 1
+  while (last >= 0 && lines[last].trim() === '') last--
+  if (last < 0) return null
+
+  // 1. Antigravity (agy): two BOX_SEP_RX rules with AGY_FOOTER_RX beneath the bottom rule and `>` prompt inside
+  let bottomSep = -1
+  for (let i = last; i >= Math.max(0, last - 4); i--) {
+    if (BOX_SEP_RX.test(lines[i])) { bottomSep = i; break }
+  }
+  if (bottomSep > 0 && bottomSep < last) {
+    let hasAgyFooter = false
+    for (let i = bottomSep + 1; i <= last; i++) {
+      const plain = stripAllAnsi(lines[i])
+      if (AGY_FOOTER_RX.test(plain) && !BUSY_AGY_FOOTER_RX.test(plain)) {
+        hasAgyFooter = true
+        break
+      }
+    }
+    if (hasAgyFooter) {
+      let topSep = -1
+      for (let i = bottomSep - 1; i >= 0; i--) {
+        if (BOX_SEP_RX.test(lines[i])) { topSep = i; break }
+      }
+      if (topSep >= 0) {
+        const inner = lines.slice(topSep + 1, bottomSep)
+        const nonEmpty = inner.filter(l => l.trim().length > 0)
+        if (nonEmpty.length > 0 && /^\s*[>\u276F]/.test(nonEmpty[0])) {
+          const isPlaceholderOrEmpty =
+            nonEmpty.length === 1 &&
+            (/^\s*[>\u276F]\s*$/.test(nonEmpty[0]) || AGY_PLACEHOLDER_RX.test(nonEmpty[0]))
+          return {
+            cli: 'agy',
+            box: isPlaceholderOrEmpty ? '>' : inner.join('\n'),
+            parked: !isPlaceholderOrEmpty,
+          }
+        }
+      }
+    }
+  }
+
+  // Defer Codex 0.172/0.174 panes with standard idle hint footer to upstream's composer/dim-ghost detector.
+  if (hasIdleFooter(lines)) return null
+
+  // 2. Legacy OpenAI Codex (codex): `›` (\u203a) prompt line above trailing Codex model/path status line.
+  // Require the very last non-blank row to be the legacy Codex model/path footer or queue hint,
+  // so Codex 0.172+ panes (e.g. a typed draft that hides the hint row leaving `⚠ N warning`, or
+  // prose following a status line) are never mistaken for an idle legacy Codex prompt.
+  const lastPlain = stripAllAnsi(lines[last])
+  const lastIsCodexFooter = CODEX_MODEL_STATUS_RX.test(lastPlain) || CODEX_QUEUE_HINT_RX.test(lastPlain)
+  let statusStart = last + 1
+  let hasCodexModelLine = false
+  let hasQueueHint = false
+  if (lastIsCodexFooter) {
+    for (let i = Math.max(0, last - 3); i <= last; i++) {
+      const plain = stripAllAnsi(lines[i])
+      if (plain.trim() === '') continue
+      if (CODEX_MODEL_STATUS_RX.test(plain)) {
+        hasCodexModelLine = true
+        if (i < statusStart) statusStart = i
+      } else if (CODEX_QUEUE_HINT_RX.test(plain)) {
+        hasQueueHint = true
+        if (i < statusStart) statusStart = i
+      }
+    }
+  }
+  if (statusStart <= last) {
+    let promptIdx = -1
+    for (let i = statusStart - 1; i >= Math.max(0, statusStart - 10); i--) {
+      const plain = stripAllAnsi(lines[i])
+      if (/^\s*[•⏺]/.test(plain) || BOX_SEP_RX.test(plain)) break
+      if (CODEX_PROMPT_RX.test(plain)) {
+        promptIdx = i
+        break
+      }
+    }
+    if (promptIdx >= 0) {
+      let boxEnd = statusStart
+      while (boxEnd > promptIdx + 1 && lines[boxEnd - 1].trim() === '') boxEnd--
+      const inner = lines.slice(promptIdx, boxEnd)
+      const nonEmpty = inner.filter(l => l.trim().length > 0)
+      const isPlaceholderOrEmpty =
+        nonEmpty.length === 1 && CODEX_PLACEHOLDER_RX.test(stripAllAnsi(nonEmpty[0]))
+      let codexBusyAbove = false
+      for (let i = promptIdx - 1; i >= 0; i--) {
+        const plain = stripAllAnsi(lines[i])
+        if (plain.trim() === '' || /^\s*⚠\b/.test(plain)) continue
+        if (CODEX_LIVE_BUSY_LINE_RX.test(plain)) codexBusyAbove = true
+        break
+      }
+      return {
+        cli: 'codex',
+        box: isPlaceholderOrEmpty ? '\u203a' : inner.join('\n'),
+        parked: !isPlaceholderOrEmpty,
+        busy: codexBusyAbove || hasQueueHint,
+        booting: !hasCodexModelLine,
+      }
+    }
+  } else if (
+    CODEX_PROMPT_RX.test(stripAllAnsi(lines[last])) &&
+    lines.some(l => /OpenAI Codex/i.test(l))
+  ) {
+    const plainLast = stripAllAnsi(lines[last])
+    const isPlaceholderOrEmpty = CODEX_PLACEHOLDER_RX.test(plainLast)
+    return {
+      cli: 'codex',
+      box: isPlaceholderOrEmpty ? '\u203a' : lines[last],
+      parked: !isPlaceholderOrEmpty,
+      busy: false,
+      booting: isPlaceholderOrEmpty,
+    }
+  }
+
+  return null
+}
+
 function liveInputBox(pane: string): string | null {
   const lines = pane.split('\n')
+  const alt = detectAltCliInput(lines)
+  if (alt !== null) return alt.box
   const box = liveInputBoxBounds(lines)
   return box == null ? null : lines.slice(box.topSep + 1, box.bottomSep).join('\n')
 }
@@ -2160,6 +2321,16 @@ export function shouldRetrySubmit(
 
   const retryPaneLines = pane.split('\n')
 
+  const rawMin = opts.minHintChars
+  const safeMin = typeof rawMin === 'number' && Number.isFinite(rawMin) ? rawMin : 16
+  const minHint = Math.max(safeMin, 1)
+
+  const retryAlt = detectAltCliInput(retryPaneLines)
+  if (retryAlt !== null) {
+    if (!retryAlt.parked || retryAlt.busy || retryAlt.booting || payloadHint.length < minHint) return false
+    return retryAlt.box.includes(payloadHint)
+  }
+
   // Busy pane: the turn is mid-flight, no retry needed. Region-scoped (same
   // as detectPaneState) so a stale token-counter line does not suppress a
   // legitimate retry on an idle pane.
@@ -2171,7 +2342,7 @@ export function shouldRetrySubmit(
   }
   // Footer-region `esc to interrupt` check (same scoping as detectPaneState).
   const retryFooterRegion = liveTailRegion(retryPaneLines, LIVE_FOOTER_REGION_LINES)
-  if (BUSY_ESC_TO_INTERRUPT_RX.test(retryFooterRegion)) return false
+  if (BUSY_ESC_TO_INTERRUPT_RX.test(retryFooterRegion) || BUSY_AGY_FOOTER_RX.test(retryFooterRegion)) return false
 
   // Path 1: placeholder is unambiguous, retry regardless of hint -- and it is
   // checked BEFORE the idle-footer gate below. The footer beneath a placeholder
@@ -2191,15 +2362,6 @@ export function shouldRetrySubmit(
   if (inputBox == null) return false
 
   // Path 2: verbatim payload parked in the input box.
-  // Clamp the minimum hint length to >= 1. minHintChars=0 paired with
-  // an empty payloadHint would otherwise let `inputBox.includes("")`
-  // return true for every non-empty box, retrying Enter on every idle
-  // pane. Non-finite inputs (NaN, Infinity) fall back to the default
-  // so a malformed caller can't silently disable or saturate the
-  // verbatim path either.
-  const rawMin = opts.minHintChars
-  const safeMin = typeof rawMin === 'number' && Number.isFinite(rawMin) ? rawMin : 16
-  const minHint = Math.max(safeMin, 1)
   if (payloadHint.length < minHint) return false
   return inputBox.includes(payloadHint)
 }
@@ -2546,9 +2708,9 @@ export function parkedInputText(pane: string): string | null {
   if (detectPaneState(pane) !== 'typing') return null
   const box = liveInputBox(pane)
   if (box == null) return null
-  // Collapse terminal wrap, then strip the leading ❯ prompt marker so the
+  // Collapse terminal wrap, then strip the leading ❯ / › / > prompt marker so the
   // re-injected text is the message itself, not the prompt glyph.
-  const flat = box.replace(/\s+/g, ' ').trim().replace(/^❯\s*/, '').trim()
+  const flat = box.replace(/\s+/g, ' ').trim().replace(/^(?:❯|\u203a|>)\s*/, '').trim()
   return flat.length > 0 ? flat : null
 }
 
@@ -2671,7 +2833,7 @@ export function parkedInputRowCount(pane: string): number {
   if (box == null) return 0
   return box
     .split('\n')
-    .map((row) => row.replace(/^\s*❯/, '').trim())
+    .map((row) => row.replace(/^\s*(?:❯|\u203a|>)/, '').trim())
     .filter((row) => row.length > 0).length
 }
 

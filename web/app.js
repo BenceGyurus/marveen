@@ -5398,7 +5398,7 @@ async function openMarveenDetail() {
   document.getElementById('agentDetailDesc').textContent = m.description || ''
   // The main agent's name is BOT_NAME in .env (the onboarding sets it), not an agent-config displayName.
   resetAgentRename(false)
-  document.getElementById('agentDetailModel').textContent = m.model || '-'
+  document.getElementById('agentDetailModel').textContent = formatModelBadgeLabel(m.model || '-', m.cliType)
   // CHANNELUNCONF1110: it said "connected" unconditionally, also on an install whose channel has no token.
   document.getElementById('agentDetailChStatus').innerHTML = m.mainChannelUnconfigured
     ? `<span class="tg-status"><span class="tg-dot"></span>${t('agents.channel.not_configured')}</span>`
@@ -5436,9 +5436,11 @@ async function openMarveenDetail() {
     }
     marveenModelSelect.value = mv
   }
+  const mainModelGroup = document.getElementById('mainOrchestratorModelGroup')
+  if (mainModelGroup) mainModelGroup.hidden = false
   // Populate the model dropdown groups (auto/manual) AND surface the OpenRouter
   // curation button -- this is the main agent, the only place curation lives.
-  loadAvailableModels()
+  loadAvailableModels().then(() => syncMainModelSelectOptions(m.activeModel || m.model || ''))
   // Surface the "channels restart" button -- destructive, but mobile-safe
   // when the Telegram plugin wedges and you're away from a terminal.
   document.getElementById('marveenRestartBtn').hidden = false
@@ -5453,9 +5455,13 @@ async function openMarveenDetail() {
     const claudeRes = await fetch('/api/marveen')
     if (claudeRes.ok) {
       mFull = await claudeRes.json()
+      window._marveen = { ...(window._marveen || {}), ...mFull }
       document.getElementById('editClaudeMd').value = mFull.claudeMd || ''
       document.getElementById('editSoulMd').value = mFull.soulMd || ''
       document.getElementById('editMcpJson').value = mFull.mcpJson || ''
+      document.getElementById('agentDetailChStatus').innerHTML = mFull.mainChannelUnconfigured
+        ? `<span class="tg-status"><span class="tg-dot"></span>${t('agents.channel.not_configured')}</span>`
+        : `<span class="tg-status"><span class="tg-dot connected"></span>${t('agents.channel.connected')}</span>`
     }
   } catch {}
   applyMarveenReadonlyMode(true)
@@ -5663,6 +5669,89 @@ async function confirmEngineBoundary(agent) {
   await loadAgents()
 }
 
+function formatModelBadgeLabel(model, cliType) {
+  if (!model || model === 'inherit') return 'inherit'
+  if (model.startsWith('agy:')) return `Antigravity · ${model.slice(4)}`
+  if (model.startsWith('codex:')) return `Codex · ${model.slice(6)}`
+  if (model.startsWith('claude:')) return `Claude · ${model.slice(7)}`
+  if (cliType === 'agy') return `Antigravity · ${model}`
+  if (cliType === 'codex') return `Codex · ${model}`
+  if (model.startsWith('gpt-') || model.startsWith('o1') || model.startsWith('o3') || model.startsWith('o4') || model.includes('codex')) {
+    return `Codex · ${model}`
+  }
+  if (model.startsWith('gemini-')) return `Antigravity · ${model}`
+  return model
+}
+
+function findMatchingModelOption(sel, rawValue) {
+  if (!sel || !rawValue) return null
+  const opts = Array.from(sel.options)
+  return opts.find(o => o.value === rawValue) || opts.find(o => o.dataset && o.dataset.rawId === rawValue) || null
+}
+
+function syncMainModelSelectOptions(currentModel) {
+  const src = document.getElementById('editAgentModel')
+  const dst = document.getElementById('editMainModelSelect')
+  if (!src || !dst) return
+  const prev = currentModel || dst.value || ''
+  dst.replaceChildren()
+  for (const child of Array.from(src.children)) {
+    if (child.tagName === 'OPTGROUP') {
+      if (child.id === 'editAgentModelCustomProviderGroup') continue
+      if (child.style.display === 'none' || child.children.length === 0) continue
+      const grp = child.cloneNode(true)
+      dst.appendChild(grp)
+    }
+  }
+  const mv = prev.trim()
+  if (mv) {
+    let matched = findMatchingModelOption(dst, mv)
+    if (!matched) {
+      const opt = document.createElement('option')
+      opt.value = mv
+      opt.className = 'dynamic-model-opt'
+      opt.textContent = mv
+      dst.appendChild(opt)
+      matched = opt
+    }
+    dst.value = matched.value
+  }
+}
+
+function populateDynamicCliGroup(groupIds, models, groupLabel) {
+  const list = Array.isArray(models) ? models : []
+  for (const groupId of groupIds) {
+    const group = document.getElementById(groupId)
+    if (!group) continue
+    const sel = group.parentElement
+    const prevVal = sel ? sel.value : ''
+    group.label = groupLabel
+    group.replaceChildren()
+    if (list.length === 0) {
+      group.style.display = 'none'
+      continue
+    }
+    group.style.display = ''
+    for (const m of list) {
+      if (sel) {
+        Array.from(sel.querySelectorAll('option.dynamic-model-opt')).forEach((o) => {
+          if (o.value === m.id || (m.rawId && o.value === m.rawId)) o.remove()
+        })
+      }
+      const opt = document.createElement('option')
+      opt.value = m.id
+      if (m.rawId) opt.dataset.rawId = m.rawId
+      if (m.cli) opt.dataset.cli = m.cli
+      opt.textContent = m.label
+      group.appendChild(opt)
+    }
+    if (sel && prevVal) {
+      const matched = findMatchingModelOption(sel, prevVal)
+      if (matched) sel.value = matched.value
+    }
+  }
+}
+
 function renderAgents() {
   agentsGrid.querySelectorAll('.agent-card:not(.add-card)').forEach((el) => el.remove())
 
@@ -5674,8 +5763,8 @@ function renderAgents() {
     // model (readActiveModelFromProjectDir). Mirror the sub-agent card, which
     // uses the model value as both the badge label and class. Fall back to
     // 'opus' only before /api/marveen has resolved (or on a legacy backend).
-    const mainModelLabel = m.model || 'opus'
-    const mainModelClass = m.model || 'opus'
+    const mainModelLabel = formatModelBadgeLabel(m.model || 'opus', m.cliType)
+    const mainModelClass = String(m.model || 'opus').replace(/^(?:agy|codex|claude):/, '')
     const mCard = document.createElement('div')
     mCard.className = 'agent-card marveen-card'
     mCard.innerHTML = `
@@ -5732,8 +5821,8 @@ function renderAgents() {
       ? `<img ${avatarSrcAttr(`/api/agents/${encodeURIComponent(agent.name)}/avatar${avatarBust()}`)} alt="${escapeHtml(label)}" onerror="this.replaceWith(document.createTextNode(this.alt.charAt(0).toUpperCase()))">`
       : initial
 
-    const modelClass = agent.model && agent.model !== 'inherit' ? agent.model : ''
-    const modelLabel = agent.model || 'inherit'
+    const modelClass = agent.model && agent.model !== 'inherit' ? String(agent.model).replace(/^(?:agy|codex|claude):/, '') : ''
+    const modelLabel = formatModelBadgeLabel(agent.model || 'inherit', agent.cliType)
     const chConnected = agentOwnChannelConnected(agent)
     const chDotClass = chConnected ? 'connected' : 'disconnected'
     const chLabel = chConnected ? t('agents.status.online') : t('agents.status.offline')
@@ -5990,7 +6079,7 @@ async function openAgentDetail(agentName) {
   document.getElementById('agentDetailName').textContent = detailLabel
   document.getElementById('agentDetailDesc').textContent = currentAgent.description || ''
   resetAgentRename(true)
-  document.getElementById('agentDetailModel').textContent = currentAgent.activeModel || currentAgent.model || 'inherit'
+  document.getElementById('agentDetailModel').textContent = formatModelBadgeLabel(currentAgent.activeModel || currentAgent.model || 'inherit', currentAgent.cliType)
   document.getElementById('agentDetailModelRestarting').hidden = true
 
   const chConnected = agentOwnChannelConnected(currentAgent)
@@ -6043,14 +6132,16 @@ async function openAgentDetail(agentName) {
       // A model saved as the picker value ("custom:<id>") is no model id: leave the field empty, so a save asks for one.
       if (modelInput) modelInput.value = mv.startsWith('custom:') ? '' : mv
     } else {
-      if (!Array.from(sel.options).some(o => o.value === mv)) {
+      let matchedOpt = findMatchingModelOption(sel, mv)
+      if (!matchedOpt) {
         const opt = document.createElement('option')
         opt.value = mv
         opt.className = 'dynamic-model-opt'
         opt.textContent = mv.startsWith('openrouter-auto:') ? `🔀 ${mv}` : `🔀 ${mv}`
         sel.appendChild(opt)
+        matchedOpt = opt
       }
-      sel.value = mv
+      sel.value = matchedOpt.value
     }
     // PICKERCLIKAPU923: re-apply the CLI gate AFTER the value is set, so the
     // agent's current model is never the disabled option regardless of which
@@ -6096,8 +6187,10 @@ async function openAgentDetail(agentName) {
   // Process control
   updateProcessControl(currentAgent)
 
-  // Channels restart button is Marveen-only -- hide on normal agents.
+  // Channels restart button and main-model selector are Marveen-only -- hide on normal agents.
   document.getElementById('marveenRestartBtn').hidden = true
+  const mainModelGroup = document.getElementById('mainOrchestratorModelGroup')
+  if (mainModelGroup) mainModelGroup.hidden = true
 
   // Restore editable Settings (Marveen detail flips this to read-only).
   applyMarveenReadonlyMode(false)
@@ -6876,6 +6969,10 @@ async function loadAvailableModels() {
     if (!res.ok) return
     const data = await res.json()
     applyClaudeCliGate(data)
+
+    populateDynamicCliGroup(['codexModelGroup', 'agentModelCodexGroup'], data.codex, t('agents.model.optgroup_codex'))
+    populateDynamicCliGroup(['agyModelGroup', 'agentModelAgyGroup'], data.agy, t('agents.model.optgroup_agy'))
+
     const deepseekModels = Array.isArray(data.deepseek) ? data.deepseek : []
     const editGroup = document.getElementById('deepseekModelGroup')
     const wizardGroup = document.getElementById('agentModelDeepseekGroup')
@@ -6989,6 +7086,10 @@ async function loadAvailableModels() {
     updateCustomModelIdRow(document.getElementById('editAgentModel'))
     applySubAgentAuthAdvice(data.subAgentAuth)
     updateCustomModelIdRow(document.getElementById('agentModel'))
+    const mainModelGroup = document.getElementById('mainOrchestratorModelGroup')
+    if (mainModelGroup && !mainModelGroup.hidden) {
+      syncMainModelSelectOptions(currentAgent?.activeModel || currentAgent?.model || '')
+    }
   } catch { /* dashboard not available */ }
 }
 
@@ -7828,6 +7929,43 @@ document.getElementById('saveModelBtn').addEventListener('click', async () => {
     startModelRestartPolling(name, newModel, triggeredAt)
   } catch { showToast(t('common.error_save'), 'error') }
 })
+
+const saveMainModelBtn = document.getElementById('saveMainModelBtn')
+if (saveMainModelBtn) {
+  saveMainModelBtn.addEventListener('click', async () => {
+    const sel = document.getElementById('editMainModelSelect')
+    const newModel = sel ? sel.value.trim() : ''
+    if (!newModel) return
+    saveMainModelBtn.disabled = true
+    try {
+      const res = await fetch('/api/marveen/model', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: newModel }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        showToast(data.error || t('common.error_save'), 'error')
+        return
+      }
+      if (window._marveen) {
+        window._marveen.model = data.model || newModel
+        window._marveen.cliType = data.cliType || window._marveen.cliType
+      }
+      if (currentAgent) {
+        currentAgent.model = data.model || newModel
+        currentAgent.cliType = data.cliType || currentAgent.cliType
+      }
+      document.getElementById('agentDetailModel').textContent = formatModelBadgeLabel(data.model || newModel, data.cliType)
+      renderAgents()
+      showToast(t('agents.toast.model_save_restart'))
+    } catch {
+      showToast(t('common.error_save'), 'error')
+    } finally {
+      saveMainModelBtn.disabled = false
+    }
+  })
+}
 
 // CODEXUI1213: the model and the effort are launch-only: the server keeps them without a stop, the next start uses them.
 document.getElementById('saveCodexLaunchBtn').addEventListener('click', async () => {
@@ -8878,10 +9016,14 @@ function updateProviderUI() {
   const howto = document.getElementById('chHowtoContent')
   const pairingInfo = document.getElementById('chPairingInfo')
   const discordChannelGroup = document.getElementById('chDiscordChannelIdGroup')
+  const tgAllowFromGroup = document.getElementById('chTelegramAllowFromGroup')
+  const editTokenToggleBtn = document.getElementById('chEditTokenToggleBtn')
   const tokenGroup = document.getElementById('chTokenGroup')
   // Teams config is terminal-driven (creds land in the .env via setup-azure-bot.sh),
   // not a dashboard token paste -- default the token field visible, hide it for teams.
   if (tokenGroup) tokenGroup.hidden = false
+  if (tgAllowFromGroup) tgAllowFromGroup.hidden = !isTg
+  if (editTokenToggleBtn) editTokenToggleBtn.hidden = (currentChannelProvider === 'teams')
 
   if (isTg) {
     if (title) title.textContent = t('channel.setup.tg_title')
@@ -8947,6 +9089,14 @@ function updateChannelTab(agent) {
     document.getElementById('chRunningNotice').hidden = !running
   }
   document.getElementById('chTokenInput').value = ''
+  const tgAllowInput = document.getElementById('chTelegramAllowFromInput')
+  if (tgAllowInput) tgAllowInput.value = ''
+  const updTokenInput = document.getElementById('chUpdateTokenInput')
+  if (updTokenInput) updTokenInput.value = ''
+  const editTokenRow = document.getElementById('chEditTokenRow')
+  if (editTokenRow) editTokenRow.hidden = true
+  const addAllowedInput = document.getElementById('chAddAllowedInput')
+  if (addAllowedInput) addAllowedInput.value = ''
   const slackInput = document.getElementById('chSlackAppToken')
   if (slackInput) slackInput.value = ''
   const discordChanInput = document.getElementById('chDiscordChannelId')
@@ -9001,7 +9151,13 @@ document.getElementById('chConnectBtn').addEventListener('click', async () => {
   }
 
   const payload = { botToken: token }
-  if (currentChannelProvider === 'slack') {
+  if (currentChannelProvider === 'telegram') {
+    const rawAllow = document.getElementById('chTelegramAllowFromInput')?.value.trim() || ''
+    if (rawAllow) {
+      const ids = rawAllow.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+      if (ids.length > 0) payload.allowFrom = ids
+    }
+  } else if (currentChannelProvider === 'slack') {
     const appToken = document.getElementById('chSlackAppToken').value.trim()
     if (appToken) payload.appToken = appToken
   } else if (currentChannelProvider === 'discord') {
@@ -9039,8 +9195,13 @@ document.getElementById('chConnectBtn').addEventListener('click', async () => {
     else showToast(t('channel.toast.connected', { provider: getProviderLabel() }) + (result.pollerNote ? ' ' + t('channel.telegram.poller_unverifiable') : ''), result.pollerNote ? { kind: 'warn', duration: 10000 } : 'success')
     // Refresh detail
     // CHANNELUNCONF1110: the main agent's detail draws from /api/marveen; fetch it first so the status and the banner follow.
-    if (currentAgent.name === mainAgentId()) await refreshMainChannelUnconfBanner()
-    await openAgentDetail(currentAgent.name)
+    if (currentAgent.name === mainAgentId()) {
+      await refreshMainChannelUnconfBanner()
+      await openMarveenDetail()
+      switchAgentTab('channel')
+    } else {
+      await openAgentDetail(currentAgent.name)
+    }
     loadAgents()
   } catch (err) {
     showToast(`${t('common.error')}: ${err.message}`, 'error')
@@ -9267,6 +9428,71 @@ async function removeAllowed(kind, id) {
 }
 
 document.getElementById('chRefreshAllowedBtn').addEventListener('click', refreshAllowedList)
+
+document.getElementById('chEditTokenToggleBtn')?.addEventListener('click', () => {
+  const row = document.getElementById('chEditTokenRow')
+  if (!row) return
+  row.hidden = !row.hidden
+  if (!row.hidden) document.getElementById('chUpdateTokenInput')?.focus()
+})
+
+document.getElementById('chSaveTokenBtn')?.addEventListener('click', async () => {
+  if (!currentAgent) return
+  const input = document.getElementById('chUpdateTokenInput')
+  const token = input?.value.trim() || ''
+  if (!token) { input?.focus(); return }
+  const btn = document.getElementById('chSaveTokenBtn')
+  btn.disabled = true
+  try {
+    const res = await fetch(`${channelApiBase()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ botToken: token, preserveAccess: true }),
+    })
+    const result = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(result.error || t('channel.toast.connect_error'))
+    if (result.restartError) showToast(t('agents.channel.saved_restart_failed', { provider: getProviderLabel(), cmd: result.restartCommand || '' }), { kind: 'warn', duration: 12000 })
+    else showToast(t('channel.toast.token_updated'), 'success')
+    if (currentAgent.name === mainAgentId()) {
+      await refreshMainChannelUnconfBanner()
+      await openMarveenDetail()
+      switchAgentTab('channel')
+    } else {
+      await openAgentDetail(currentAgent.name)
+    }
+    loadAgents()
+  } catch (err) {
+    showToast(`${t('common.error')}: ${err.message}`, 'error')
+  } finally {
+    btn.disabled = false
+  }
+})
+
+document.getElementById('chAddAllowedBtn')?.addEventListener('click', async () => {
+  if (!currentAgent) return
+  const input = document.getElementById('chAddAllowedInput')
+  const kind = document.getElementById('chAddAllowedKind')?.value === 'group' ? 'group' : 'user'
+  const id = input?.value.trim() || ''
+  if (!id) { input?.focus(); return }
+  const btn = document.getElementById('chAddAllowedBtn')
+  btn.disabled = true
+  try {
+    const res = await fetch(`${channelApiBase()}/allowed`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, kind }),
+    })
+    const result = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(result.error || t('channel.toast.allowed_add_error'))
+    if (input) input.value = ''
+    showToast(t('channel.toast.allowed_added', { id: result.id || id }), 'success')
+    refreshAllowedList()
+  } catch (err) {
+    showToast(`${t('common.error')}: ${err.message}`, 'error')
+  } finally {
+    btn.disabled = false
+  }
+})
 
 // INVITELINKLIST1201: the links of the invites made in this page, by token. The list shows the server's link and
 // falls back to this one, so a freshly made invite always shows its link and its copy button.
@@ -9548,8 +9774,13 @@ document.getElementById('chDisconnectBtn').addEventListener('click', async () =>
     if (!reply.ok) { showToast(t('common.not_done', { msg: refusalReason(res, reply.body) }), 'error'); return }
     showToast(t('channel.toast.disconnected', { provider: provLabel }), 'success')
     // CHANNELUNCONF1110: the main agent's detail draws from /api/marveen; fetch it first so the status and the banner follow.
-    if (currentAgent.name === mainAgentId()) await refreshMainChannelUnconfBanner()
-    await openAgentDetail(currentAgent.name)
+    if (currentAgent.name === mainAgentId()) {
+      await refreshMainChannelUnconfBanner()
+      await openMarveenDetail()
+      switchAgentTab('channel')
+    } else {
+      await openAgentDetail(currentAgent.name)
+    }
     loadAgents()
   } catch {
     showToast(t('channel.toast.disconnect_error'), 'error')
@@ -19069,6 +19300,8 @@ function onbClaudeLoginHtml() {
     + `<div class="onb-hint">${escapeHtml(t('onboarding.step1.paste_fallback'))}</div>`
 }
 function onbStep1Html(s) {
+  const cli = (s && s.mainCliType) || 'claude'
+  const placeholder = cli === 'agy' ? 'AIza... (GEMINI_API_KEY)' : cli === 'codex' ? 'sk-... (OPENAI_API_KEY)' : 'sk-ant-oat01-...'
   return `<p>${escapeHtml(t('onboarding.step1.desc'))}</p>`
     + (s.claudeAuthPresent
       ? `<p class="onb-ok-line">${escapeHtml(t('onboarding.step1.auth_done'))}</p>`
@@ -19076,7 +19309,7 @@ function onbStep1Html(s) {
         + `<div id="onbClaudeSection">`
         + onbClaudeLoginHtml()
         + `<label class="form-label-sm">${escapeHtml(t('onboarding.step1.token_label'))}</label>`
-        + `<input id="onbToken" type="password" class="onb-input" placeholder="sk-ant-oat01-..." autocomplete="off">`
+        + `<input id="onbToken" data-provider="${escapeHtml(cli)}" type="password" class="onb-input" placeholder="${placeholder}" autocomplete="off">`
         + `<div class="onb-hint">${escapeHtml(t('onboarding.step1.token_hint'))}</div>`
         + `</div>`
         + `<button class="btn-primary btn-compact" id="onbAuthBtn">${escapeHtml(t('onboarding.step1.save_btn'))}</button>`)
@@ -19227,6 +19460,7 @@ function wireOnboarding(step) {
     if (authBtn) authBtn.addEventListener('click', async () => {
       const router = onbRouterSelected()
       const token = router ? '' : (document.getElementById('onbToken').value || '').trim()
+      const provider = router ? 'claude' : ((document.getElementById('onbToken')?.getAttribute('data-provider')) || 'claude')
       const routerKey = router ? (document.getElementById('onbRouterKey').value || '').trim() : ''
       const routerModel = router ? (document.getElementById('onbRouterModel').value || '') : ''
       const useStored = router && !routerKey && !!(document.getElementById('onbRouterSection') || { dataset: {} }).dataset.keyStored
@@ -19235,7 +19469,8 @@ function wireOnboarding(step) {
       authBtn.disabled = true; onbMsg(t('onboarding.saving'))
       try {
         const payload = useStored ? { useStoredRouterKey: true, routerModel } : router ? { routerKey, routerModel } : { token }
-        const res = await fetch('/api/onboarding/claude-auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        const reqPayload = (!router && (provider === 'agy' || provider === 'codex')) ? { provider, apiKey: token } : payload
+        const res = await fetch('/api/onboarding/claude-auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reqPayload) })
         const d = await res.json().catch(() => ({}))
         if (!res.ok) { authBtn.disabled = false; if (await onbOwnerRefused(d)) return; onbMsg(d.code === 'owner_session_required' ? t('onboarding.step1.owner_login_required') : onbAuthErrorText(d, router), true); return }
         // Fresh-install path: the server restarts the (previously
