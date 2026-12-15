@@ -2118,6 +2118,7 @@ esac
 # the server's global environment, so every sub-agent session inherited the
 # MAIN session's channel state dir. The -g -u after the launch cleans a server
 # polluted earlier.
+# Headroom context optimizer wrapper (`headroom wrap claude --` / `headroom wrap codex --`) when installed, enabled, healthy, and supported.
 MAIN_LAUNCH_CMD=""
 if [ "$MAIN_CLI_TYPE" = "codex" ]; then
   prepare_alt_cli_workspace "$INSTALL_DIR" "codex"
@@ -2125,6 +2126,20 @@ if [ "$MAIN_CLI_TYPE" = "codex" ]; then
   _codex_dir="${CODEX_BIN%/*}"
   _codex_path_prefix=""
   [ -n "$_codex_dir" ] && [ "$_codex_dir" != "$CODEX_BIN" ] && _codex_path_prefix="PATH=$(sh_single_quote "$_codex_dir"):\"\$PATH\" "
+  case "${MARVEEN_HEADROOM:-1}" in
+    0|false|FALSE|off|OFF|no|NO) ;;
+    *)
+      if [ -z "${OPENAI_BASE_URL:-}" ] || [ "${MARVEEN_HEADROOM_WRAP_CUSTOM_URL:-0}" = "1" ]; then
+        _hr_bin="$(command -v headroom 2>/dev/null || true)"
+        [ -z "$_hr_bin" ] && [ -x "$HOME/.local/bin/headroom" ] && _hr_bin="$HOME/.local/bin/headroom"
+        [ -z "$_hr_bin" ] && [ -x "$HOME/.local/share/marveen-headroom-venv/bin/headroom" ] && _hr_bin="$HOME/.local/share/marveen-headroom-venv/bin/headroom"
+        if [ -n "$_hr_bin" ] && "$_hr_bin" --version >/dev/null 2>&1 && "$_hr_bin" wrap --help 2>&1 | grep -q "codex"; then
+          _codex_cmd="$(sh_single_quote "$_hr_bin") wrap codex --"
+        fi
+        unset _hr_bin
+      fi
+      ;;
+  esac
   _alt_env=""
   for _ek in OPENAI_API_KEY OPENAI_BASE_URL; do
     eval "_ev=\${${_ek}:-}"
@@ -2147,6 +2162,20 @@ elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
   MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_agy_path_prefix}$(sh_single_quote "$AGY_BIN") --dangerously-skip-permissions ${AGY_MODEL_FLAG}"
   unset _agy_dir _agy_path_prefix _alt_env _ek _ev
 else
+  case "${MARVEEN_HEADROOM:-1}" in
+    0|false|FALSE|off|OFF|no|NO) ;;
+    *)
+      if [ -z "$CUSTOM_PROVIDER_ENV" ] && ! printf '%s' "$MAIN_MODEL" | grep -qE '/|^deepseek-|^minimax-'; then
+        _hr_bin="$(command -v headroom 2>/dev/null || true)"
+        [ -z "$_hr_bin" ] && [ -x "$HOME/.local/bin/headroom" ] && _hr_bin="$HOME/.local/bin/headroom"
+        [ -z "$_hr_bin" ] && [ -x "$HOME/.local/share/marveen-headroom-venv/bin/headroom" ] && _hr_bin="$HOME/.local/share/marveen-headroom-venv/bin/headroom"
+        if [ -n "$_hr_bin" ] && "$_hr_bin" --version >/dev/null 2>&1; then
+          CLAUDE="$(sh_single_quote "$_hr_bin") wrap claude --"
+        fi
+        unset _hr_bin
+      fi
+      ;;
+  esac
   MAIN_ALT_LAUNCH_CMD=""
 fi
 

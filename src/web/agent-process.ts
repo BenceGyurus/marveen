@@ -137,7 +137,7 @@ const tmuxBin = makeLazyBinResolver('tmux')
 const claudeBin = makeLazyBinResolver('claude')
 const codexBin = makeLazyBinResolver('codex')
 const agyBin = makeLazyBinResolver('agy')
-import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, prepareWorkspaceForCli, resolveCliBinary, type CliType } from '../cli-detector.js'
+import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, prepareWorkspaceForCli, resolveHeadroomLauncher, resolveCliBinary, type CliType } from '../cli-detector.js'
 
 /** AGENT_DISALLOWED_TOOLS as a launch flag (leading space), or '' when none is set. */
 export function disallowedToolsFlag(): string {
@@ -4097,19 +4097,33 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
           .filter(Boolean)
           .join(' && ')
       : ''
+    const hasCustomClaudeBaseUrl = cliType === 'claude' && (isCustom || model.includes('/') || model.startsWith('deepseek-') || model.startsWith('minimax-'))
+    const headroomClaudeWrap = cliType === 'claude' ? resolveHeadroomLauncher('claude', '', { hasCustomBaseUrl: hasCustomClaudeBaseUrl }) : ''
+    const hasCustomCodexBaseUrl = cliType === 'codex' && Boolean(resolveAltEnvVal('OPENAI_BASE_URL'))
+    const hasCustomAgyBaseUrl = cliType === 'agy' && Boolean(resolveAltEnvVal('GEMINI_API_BASE'))
     const resolvedCodexBin = cliType === 'codex' ? (resolveCliBinary('codex') ?? codexBin()) : ''
     const resolvedAgyBin = cliType === 'agy' ? (resolveCliBinary('agy') ?? agyBin()) : ''
     const codexPathPrefix = resolvedCodexBin ? `PATH=${shSingleQuote(dirname(resolvedCodexBin))}:"$PATH" ` : ''
     const agyPathPrefix = resolvedAgyBin ? `PATH=${shSingleQuote(dirname(resolvedAgyBin))}:"$PATH" ` : ''
     const altCliCmd = cliType === 'codex'
-      ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${codexPathPrefix}${shSingleQuote(resolvedCodexBin)} ${continueFlag ? 'resume --last ' : ''}${skipFlag ? '--dangerously-bypass-approvals-and-sandbox ' : '--sandbox workspace-write '}${cleanModel ? `-m ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
+      ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${codexPathPrefix}${resolveHeadroomLauncher('codex', shSingleQuote(resolvedCodexBin), { hasCustomBaseUrl: hasCustomCodexBaseUrl })} ${continueFlag ? 'resume --last ' : ''}${skipFlag ? '--dangerously-bypass-approvals-and-sandbox ' : '--sandbox workspace-write '}${cleanModel ? `-m ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
       : cliType === 'agy'
-        ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${agyPathPrefix}${shSingleQuote(resolvedAgyBin)} ${continueFlag}${skipFlag}${cleanModel ? `--model ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
+        ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${agyPathPrefix}${resolveHeadroomLauncher('agy', shSingleQuote(resolvedAgyBin), { hasCustomBaseUrl: hasCustomAgyBaseUrl })} ${continueFlag}${skipFlag}${cleanModel ? `--model ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
         : ''
     const buildLaunchCmd = (launchCwd: string) => `${umaskPrefix}export PATH="${venvPathPrefix}/opt/homebrew/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH" && ${unsetTokens} && ${stateFence}${autoUpdaterEnv}${byoUnsetEnv}${promptSuggestionEnv}${mcpEnv}${channelSetup}${apiKeyEnv}${claudeConfigEnv}${helperTokenEnvPiece}${agentEgressEnv}${oauthTokenEnv}${providerEnv}${stateObserverEnv}${connectorsHuEnv}${codeModeEnv}cd "${launchCwd}" && ${claudeBin()} ${continueFlag}${skipFlag}--model ${shSingleQuote(model)}${disallowedToolsFlag()} ${channelFlag}${worksourceFlags}${bashSandboxFlag}`.trimEnd()
-    const buildResolvedLaunchCmd = (launchCwd: string) => altCliCmd
-      ? `${umaskPrefix}export PATH="${venvPathPrefix}/opt/homebrew/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH" && ${unsetTokens} && ${stateFence}${autoUpdaterEnv}${byoUnsetEnv}${promptSuggestionEnv}${mcpEnv}${channelSetup}${apiKeyEnv}${claudeConfigEnv}${helperTokenEnvPiece}${agentEgressEnv}${oauthTokenEnv}${providerEnv}${stateObserverEnv}${connectorsHuEnv}${codeModeEnv}cd "${launchCwd}" && ${altCliCmd}`
-      : (claudeModelArg !== model ? buildLaunchCmd(launchCwd).replace(`--model ${shSingleQuote(model)}`, `--model ${shSingleQuote(claudeModelArg)}`) : buildLaunchCmd(launchCwd))
+    const buildResolvedLaunchCmd = (launchCwd: string) => {
+      if (altCliCmd) {
+        return `${umaskPrefix}export PATH="${venvPathPrefix}/opt/homebrew/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH" && ${unsetTokens} && ${stateFence}${autoUpdaterEnv}${byoUnsetEnv}${promptSuggestionEnv}${mcpEnv}${channelSetup}${apiKeyEnv}${claudeConfigEnv}${helperTokenEnvPiece}${agentEgressEnv}${oauthTokenEnv}${providerEnv}${stateObserverEnv}${connectorsHuEnv}${codeModeEnv}cd "${launchCwd}" && ${altCliCmd}`
+      }
+      let cmd = buildLaunchCmd(launchCwd)
+      if (claudeModelArg !== model) {
+        cmd = cmd.replace(`--model ${shSingleQuote(model)}`, `--model ${shSingleQuote(claudeModelArg)}`)
+      }
+      if (headroomClaudeWrap) {
+        cmd = cmd.replace(`cd "${launchCwd}" && ${claudeBin()} `, `cd "${launchCwd}" && ${headroomClaudeWrap} `)
+      }
+      return cmd
+    }
     // The agent's own target: for a per-user agent this is what makes the whole
     // session (and every process inside it) belong to that uid. Passing null here
     // silently started it as the router's user -- measured 2026-08-19: the start

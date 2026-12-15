@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { createHash } from 'node:crypto'
 import { makeLazyBinResolver, resolveFromPath, tryResolveFromPath } from '../platform.js'
-import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, resolveCliBinary, stampAgyWorkspaceTrust, stampCodexWorkspaceTrust, syncCliMcpConfig } from '../cli-detector.js'
+import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, resolveHeadroomLauncher, resolveCliBinary, stampAgyWorkspaceTrust, stampCodexWorkspaceTrust, syncCliMcpConfig } from '../cli-detector.js'
 import { logger } from '../logger.js'
 import { launchableInstallDefaultSync, launchableDistributionDefaultSync } from './default-model-guard.js'
 import { measureClaudeCliVersionSync } from './claude-cli-version.js'
@@ -1115,10 +1115,17 @@ export function startWorkerSessionFor(ctx: WorkerCtx): void {
   }
 
   const claudeLaunchBin = tryResolveFromPath('claude') ?? 'claude'
+  const claudeCmd = resolveHeadroomLauncher('claude', shArg(claudeLaunchBin), {
+    hasCustomBaseUrl: customEnvPrefix.length > 0 || workerModel.includes('/') || workerModel.startsWith('deepseek-') || workerModel.startsWith('minimax-'),
+  })
   const resolvedCodexBin = resolveCliBinary('codex')
   const resolvedAgyBin = resolveCliBinary('agy')
-  const codexCmd = shArg(resolvedCodexBin ?? 'codex')
-  const agyCmd = shArg(resolvedAgyBin ?? 'agy')
+  const codexCmd = resolveHeadroomLauncher('codex', shArg(resolvedCodexBin ?? 'codex'), {
+    hasCustomBaseUrl: Boolean(process.env.OPENAI_BASE_URL?.trim()),
+  })
+  const agyCmd = resolveHeadroomLauncher('agy', shArg(resolvedAgyBin ?? 'agy'), {
+    hasCustomBaseUrl: Boolean(process.env.GEMINI_API_BASE?.trim()),
+  })
   const extraPathDirs = [resolvedCodexBin, resolvedAgyBin]
     .filter((p): p is string => Boolean(p && p.includes('/')))
     .map(p => dirname(p))
@@ -1151,7 +1158,7 @@ export function startWorkerSessionFor(ctx: WorkerCtx): void {
       ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${workerExtraPathPrefix}${codexCmd} --dangerously-bypass-approvals-and-sandbox --no-alt-screen${cleanWorkerModel ? ` -m ${shArg(cleanWorkerModel)}` : ''}`
       : workerCliType === 'agy'
         ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${workerExtraPathPrefix}${agyCmd} --dangerously-skip-permissions --mode auto${cleanWorkerModel ? ` --model ${shArg(cleanWorkerModel)}` : ''}`
-        : `${shArg(claudeLaunchBin)} --dangerously-skip-permissions --model ${shArg(workerModel)} ` +
+        : `${claudeCmd} --dangerously-skip-permissions --model ${shArg(workerModel)} ` +
           // WORKERMCPSEND1104 part 2: only the servers in the worker's own MCP config, nothing from any other source.
           `--strict-mcp-config --mcp-config ${shArg(workerMcpConfigPath(ctx))}`)
   execFileSync(tmuxBin(), ['new-session', '-d', '-s', ctx.session, '-c', ctx.home, 'bash', '-lc', launch], { timeout: 8000 })

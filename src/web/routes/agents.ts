@@ -36,6 +36,7 @@ import {
   getCodexAvailableModels,
   getAgyAvailableModels,
   detectAvailableClis,
+  detectHeadroomInfo,
   readInstructionFile,
   writeUniversalInstructionFile,
   type CliType,
@@ -1409,6 +1410,7 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
       codex: getCodexAvailableModels(),
       agy: getAgyAvailableModels(),
       cliTools: detectAvailableClis(),
+      headroom: detectHeadroomInfo(),
       // HOSTINGERSUBAGENTAUTH1122: the create form's warning and router preselection.
       subAgentAuth: readSubAgentAuthAdvice(),
     })

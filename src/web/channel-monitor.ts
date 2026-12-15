@@ -1,6 +1,6 @@
 import { tmuxStderr } from './tmux-stderr.js'
 import { writeMainExtraPluginsSettings } from './main-extra-plugins-settings.js'
-import { getCliTypeForModel, stripCliModelPrefix, prepareWorkspaceForCli, type CliType } from '../cli-detector.js'
+import { getCliTypeForModel, stripCliModelPrefix, prepareWorkspaceForCli, resolveHeadroomLauncher, type CliType } from '../cli-detector.js'
 import { decideSkipTrace, decideMenuPassTrace, type SkipTraceState } from './monitor-trace.js'
 import { releaseOwnRespawnStamp, type OwnRespawnStamp } from './respawn-stamp-release.js'
 import { existsSync, readFileSync, statSync, writeFileSync, utimesSync } from 'node:fs'
@@ -1252,8 +1252,8 @@ export function buildMainSessionRespawnCmd(opts: {
   if (cliType === 'codex' || cliType === 'agy') {
     const cleanModel = stripCliModelPrefix(opts.model)
     const launcher = cliType === 'codex'
-      ? `${opts.codexPath || codexBin()} ${opts.continueSession ? 'resume --last ' : ''}--dangerously-bypass-approvals-and-sandbox${cleanModel ? ` -m ${shSingleQuote(cleanModel)}` : ''}`
-      : `${opts.agyPath || agyBin()} ${opts.continueSession ? '--continue ' : ''}--dangerously-skip-permissions${cleanModel ? ` --model ${shSingleQuote(cleanModel)}` : ''}`
+      ? `${resolveHeadroomLauncher('codex', opts.codexPath || codexBin())} ${opts.continueSession ? 'resume --last ' : ''}--dangerously-bypass-approvals-and-sandbox${cleanModel ? ` -m ${shSingleQuote(cleanModel)}` : ''}`
+      : `${resolveHeadroomLauncher('agy', opts.agyPath || agyBin())} ${opts.continueSession ? '--continue ' : ''}--dangerously-skip-permissions${cleanModel ? ` --model ${shSingleQuote(cleanModel)}` : ''}`
     return [
       venvPathLine,
       '&& export CLAUDE_CODE_DISABLE_AGENT_VIEW=1',

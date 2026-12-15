@@ -15,10 +15,15 @@ import {
   parseAgyModelsOutput,
   stampCodexWorkspaceTrust,
   stampAgyWorkspaceTrust,
+  isHeadroomEnabled,
+  resolveHeadroomBinary,
+  resolveHeadroomLauncher,
+  detectHeadroomInfo,
   syncCliMcpConfig,
   type CliType,
   type CliToolInfo,
   type CliModelEntry,
+  type HeadroomToolInfo,
   type CliProviderAdapter,
   type TimelineEntryItem,
   type RawTranscriptEventItem,
@@ -37,10 +42,15 @@ export {
   parseAgyModelsOutput,
   stampCodexWorkspaceTrust,
   stampAgyWorkspaceTrust,
+  isHeadroomEnabled,
+  resolveHeadroomBinary,
+  resolveHeadroomLauncher,
+  detectHeadroomInfo,
   syncCliMcpConfig,
   type CliType,
   type CliToolInfo,
   type CliModelEntry,
+  type HeadroomToolInfo,
   type CliProviderAdapter,
   type TimelineEntryItem,
   type RawTranscriptEventItem,
@@ -155,7 +165,8 @@ export function detectAvailableClis(): Record<CliType, CliToolInfo> {
 /**
  * Ensure an agent/worker directory has instruction symlinks (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, etc.)
  * pointing to whichever canonical regular instruction file exists (`AGENTS.md` preferred, or `CLAUDE.md`),
- * pre-trust the workspace in the target CLI provider's local config, and synchronize MCP servers.
+ * pre-trust the workspace in the target CLI provider's local config, and synchronize MCP servers
+ * (including Headroom `headroom mcp serve` when available).
  */
 export function prepareWorkspaceForCli(dir: string, cliType: CliType, opts?: { telegramReplyScript?: string }): void {
   const provider = getCliProvider(cliType)

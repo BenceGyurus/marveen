@@ -43,6 +43,14 @@ export interface CliModelEntry {
   description?: string
 }
 
+export interface HeadroomToolInfo {
+  enabled: boolean
+  available: boolean
+  binPath: string | null
+  version: string | null
+  wrapTargets: CliType[]
+}
+
 export interface AltCliPaneState {
   cli: CliType
   box: string
@@ -88,6 +96,7 @@ export interface CliProviderAdapter {
   readonly fallbackBinaryPaths?: readonly string[]
   readonly modelPrefixes: readonly string[]
   readonly instructionFiles: readonly string[]
+  readonly headroomWrapTarget?: string | null
   readonly supportsClaudeChannelsFlag: boolean
   readonly supportsSlashRename: boolean
   readonly supportsSlashClear: boolean
@@ -152,6 +161,170 @@ export function isKnownModelForCli(cli: CliType, lowerModelId: string): boolean 
   return knownModelIdsByCli.get(cli)?.has(lowerModelId) ?? false
 }
 
+// ============================================================================
+// Headroom Optimizer (`https://github.com/headroomlabs-ai/headroom`) Integration
+// ============================================================================
+
+export function isHeadroomEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.MARVEEN_HEADROOM ?? '').trim().toLowerCase()
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+  return true
+}
+
+const headroomHealthCache = new Map<string, boolean>()
+
+function headroomCacheKey(headroomBin: string): string {
+  try {
+    const st = statSync(headroomBin)
+    return `${headroomBin}:${st.mtimeMs}:${st.size}`
+  } catch {
+    return headroomBin
+  }
+}
+
+export function isHeadroomBinaryHealthy(headroomBin: string): boolean {
+  const key = headroomCacheKey(headroomBin)
+  const cached = headroomHealthCache.get(key)
+  if (cached !== undefined) return cached
+  let ok = false
+  try {
+    execFileSync(headroomBin, ['--version'], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    ok = true
+  } catch {
+    ok = false
+  }
+  headroomHealthCache.set(key, ok)
+  return ok
+}
+
+export function resolveHeadroomBinary(opts: { env?: NodeJS.ProcessEnv; homeDir?: string } = {}): string | null {
+  const env = opts.env ?? process.env
+  if (!isHeadroomEnabled(env)) return null
+
+  const explicit = (env.MARVEEN_HEADROOM_BIN ?? env.HEADROOM_BIN ?? '').trim()
+  if (explicit) {
+    try {
+      if (existsSync(explicit) && statSync(explicit).isFile() && isHeadroomBinaryHealthy(explicit)) return explicit
+    } catch { /* ignore */ }
+    return null
+  }
+
+  // Keep unit tests hermetic unless MARVEEN_HEADROOM_BIN or homeDir is explicitly provided
+  if (env.VITEST && !opts.homeDir) return null
+
+  const home = opts.homeDir || homedir()
+  const candidates = [
+    join(home, '.local', 'bin', 'headroom'),
+    join(home, '.local', 'share', 'marveen-headroom-venv', 'bin', 'headroom'),
+    ...(env.FLEET_PYTHON_VENV ? [join(env.FLEET_PYTHON_VENV, 'bin', 'headroom')] : []),
+  ]
+  for (const c of candidates) {
+    try {
+      if (existsSync(c) && statSync(c).isFile() && isHeadroomBinaryHealthy(c)) return c
+    } catch { /* ignore */ }
+  }
+
+  if (!opts.homeDir) {
+    const fromPath = tryResolveFromPath('headroom')
+    if (fromPath && isHeadroomBinaryHealthy(fromPath)) return fromPath
+  }
+  return null
+}
+
+const headroomWrapProbeCache = new Map<string, Set<string>>()
+
+function probeHeadroomWrapTargets(headroomBin: string): Set<string> {
+  const key = headroomCacheKey(headroomBin)
+  const cached = headroomWrapProbeCache.get(key)
+  if (cached) return cached
+  const targets = new Set<string>(['claude', 'codex'])
+  try {
+    const out = execFileSync(headroomBin, ['wrap', '--help'], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toLowerCase()
+    if (/\bagy\b/.test(out)) targets.add('agy')
+    if (/\bantigravity\b/.test(out)) targets.add('antigravity')
+  } catch {
+    targets.clear()
+  }
+  headroomWrapProbeCache.set(key, targets)
+  return targets
+}
+
+function quoteShellPathIfNeeded(p: string): string {
+  if (/^[a-zA-Z0-9._/-]+$/.test(p)) return p
+  return `'${p.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * Return the CLI launch prefix for `cliType`, automatically wrapping with
+ * `headroom wrap <target> --` when Headroom is installed and supports the target CLI.
+ * Falls back transparently to `rawCliBin` when Headroom is absent or disabled.
+ */
+export function resolveHeadroomLauncher(
+  cliType: CliType,
+  rawCliBin: string,
+  opts: { hasCustomBaseUrl?: boolean; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
+): string {
+  const env = opts.env ?? process.env
+  const headroomBin = resolveHeadroomBinary(opts)
+  if (!headroomBin) return rawCliBin
+
+  // When a custom API base URL is injected (e.g. Ollama / OpenRouter / OPENAI_BASE_URL / GEMINI_API_BASE),
+  // avoid overriding the configured endpoint with Headroom's local proxy unless explicitly forced.
+  if (opts.hasCustomBaseUrl && env.MARVEEN_HEADROOM_WRAP_CUSTOM_URL !== '1') {
+    return rawCliBin
+  }
+
+  const provider = providerRegistry.get(cliType)
+  let target = provider?.headroomWrapTarget ?? null
+  const supported = probeHeadroomWrapTargets(headroomBin)
+  if (target && !supported.has(target)) {
+    target = null
+  }
+  if (!target && cliType === 'agy') {
+    if (env.MARVEEN_HEADROOM_WRAP_AGY === '1') {
+      target = 'agy'
+    } else {
+      if (supported.has('agy')) target = 'agy'
+      else if (supported.has('antigravity')) target = 'antigravity'
+    }
+  }
+
+  if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) return rawCliBin
+  return `${quoteShellPathIfNeeded(headroomBin)} wrap ${target} --`
+}
+
+export function detectHeadroomInfo(opts: { env?: NodeJS.ProcessEnv; homeDir?: string } = {}): HeadroomToolInfo {
+  const env = opts.env ?? process.env
+  const enabled = isHeadroomEnabled(env)
+  const binPath = resolveHeadroomBinary(opts)
+  if (!binPath) {
+    return { enabled, available: false, binPath: null, version: null, wrapTargets: [] }
+  }
+  let version: string | null = null
+  try {
+    const out = execFileSync(binPath, ['--version'], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    version = out.split('\n')[0]?.trim() || null
+  } catch { /* ignore */ }
+  const targets = probeHeadroomWrapTargets(binPath)
+  const wrapTargets: CliType[] = ['claude', 'codex']
+  if (targets.has('agy') || targets.has('antigravity') || env.MARVEEN_HEADROOM_WRAP_AGY === '1') {
+    wrapTargets.push('agy')
+  }
+  return { enabled, available: true, binPath, version, wrapTargets }
+}
+
 const SENSITIVE_MCP_ENV_KEY_RX = /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|PRIVATE)/i
 
 interface SafeStdioMcpServer {
@@ -191,8 +364,9 @@ function readSafeStdioMcpServers(mcpJsonPath?: string): Record<string, SafeStdio
 }
 
 /**
- * Synchronize MCP servers from an agent's `.mcp.json` into non-Claude CLI
- * provider configs (`codex`, `agy`).
+ * Synchronize MCP servers from an agent's `.mcp.json` AND automatically register
+ * the Headroom MCP server (`headroom mcp serve`) when Headroom is installed,
+ * covering `claude`, `codex`, and `agy`.
  */
 export function syncCliMcpConfig(
   cliType: CliType,
@@ -200,13 +374,40 @@ export function syncCliMcpConfig(
   opts: { homeDir?: string; env?: NodeJS.ProcessEnv; telegramReplyScript?: string } = {},
 ): boolean {
   const env = opts.env ?? process.env
-  if (env.VITEST && !opts.homeDir) return false
+  if (env.VITEST && !opts.homeDir && !env.MARVEEN_HEADROOM_BIN) return false
   const home = opts.homeDir || homedir()
+  const headroomBin = resolveHeadroomBinary({ env, homeDir: opts.homeDir })
 
   try {
-    if (cliType === 'claude') return false
+    if (cliType === 'claude') {
+      if (!headroomBin || !mcpJsonPath || !existsSync(mcpJsonPath)) return false
+      if (lstatSync(mcpJsonPath).isSymbolicLink()) return false
+      const data = JSON.parse(readFileSync(mcpJsonPath, 'utf-8')) as Record<string, unknown>
+      const mcpServers =
+        data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers)
+          ? (data.mcpServers as Record<string, unknown>)
+          : {}
+      const existing = mcpServers.headroom as { command?: unknown; args?: unknown } | undefined
+      if (
+        existing &&
+        existing.command === headroomBin &&
+        Array.isArray(existing.args) &&
+        existing.args[0] === 'mcp' &&
+        existing.args[1] === 'serve'
+      ) {
+        return false
+      }
+      mcpServers.headroom = { command: headroomBin, args: ['mcp', 'serve'] }
+      data.mcpServers = mcpServers
+      writeFileSync(mcpJsonPath, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
+      try { chmodSync(mcpJsonPath, 0o600) } catch { /* ignore */ }
+      return true
+    }
 
     const servers = readSafeStdioMcpServers(mcpJsonPath)
+    if (headroomBin) {
+      servers.headroom = { command: headroomBin, args: ['mcp', 'serve'] }
+    }
     const baseDir = mcpJsonPath ? dirname(mcpJsonPath) : ''
     const replyMcpScript = opts.telegramReplyScript ?? (baseDir ? join(baseDir, 'scripts', 'channel-reply-mcp.mjs') : '')
     if (replyMcpScript && existsSync(replyMcpScript) && !lstatSync(replyMcpScript).isSymbolicLink()) {
@@ -249,8 +450,9 @@ export function syncCliMcpConfig(
       if (existsSync(configPath) && lstatSync(configPath).isSymbolicLink()) return false
       let data: Record<string, unknown> = {}
       if (existsSync(configPath)) {
+        const content = readFileSync(configPath, 'utf-8').trim()
         try {
-          const parsed: unknown = JSON.parse(readFileSync(configPath, 'utf-8'))
+          const parsed: unknown = content ? JSON.parse(content) : {}
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
           data = parsed as Record<string, unknown>
         } catch {
@@ -323,6 +525,7 @@ const claudeAdapter: CliProviderAdapter = {
   binaryName: 'claude',
   modelPrefixes: ['claude:'],
   instructionFiles: ['CLAUDE.md'],
+  headroomWrapTarget: 'claude',
   supportsClaudeChannelsFlag: true,
   supportsSlashRename: true,
   supportsSlashClear: true,
@@ -467,6 +670,7 @@ const codexAdapter: CliProviderAdapter = {
   fallbackBinaryPaths: [CHATGPT_APP_CODEX_BIN],
   modelPrefixes: ['codex:', 'openai:'],
   instructionFiles: ['AGENTS.md'],
+  headroomWrapTarget: 'codex',
   supportsClaudeChannelsFlag: false,
   supportsSlashRename: false,
   supportsSlashClear: false,
@@ -773,6 +977,7 @@ const agyAdapter: CliProviderAdapter = {
   ],
   modelPrefixes: ['agy:', 'antigravity:'],
   instructionFiles: ['GEMINI.md', 'AGENTS.md'],
+  headroomWrapTarget: null,
   supportsClaudeChannelsFlag: false,
   supportsSlashRename: false,
   supportsSlashClear: false,
