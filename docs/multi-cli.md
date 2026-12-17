@@ -128,3 +128,11 @@ A Codex (`codex:*`) és a Google Antigravity (`agy:*`) nemcsak alügynökként v
   - Telegram csatorna választásakor közvetlenül a telepítés során megadható a **Bot API Token** (`MARVEEN_TELEGRAM_BOT_TOKEN`) és az **Engedélyezett Telegram Chat ID** (`MARVEEN_ALLOWED_CHAT_ID`), amivel az `.env` és az `access.json` azonnal `allowlist` módba kerül.
 - **Teljes Dashboard UI paritás (`Ügynökök → Marveen` és minden alügynök `Csatorna` füle):**
   - A Telegram Bot Token, opcionális Chat ID(k), új Chat/Csoport ID kézi hozzáadása (`POST /api/agents/:name/channels/:provider/allowed`) és az élő Bot Token cseréje a meglévő chat-ek megtartásával közvetlenül a Dashboard UI-ról is elvégezhető mind a fő orchestratorra, mind minden alügynökre.
+
+## Fogyasztás és munkamenet
+
+A Token Monitor a Claude Code mellett az adott munkakönyvtárhoz tartozó Codex-naplókból és az Antigravity legutóbbi beszélgetéséből is gyűjt. Az ágens kiválasztása után látható a legutóbb mért kontextus, az utasításfájlok becsült tokenmérete és a projekt MCP-szervereinek száma.
+
+A helyi headless ágenseknél az `MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES` és a `MARVEEN_HEADLESS_ROTATE_TOKENS` együtt kapcsolja be az üresjárati kontextusváltást. A következő kérés új munkamenetet kap, ha mindkét határ teljesült, és az ágens friss `HANDOFF.md` fájlt hagyott.
+
+A kvótaváltás beállítása a `store/model-fallback.json` fájlban történik. Az `enabled` kapcsoló aktiválja, a `chain` első eleme az elsődleges modell, a többi pedig a sorrendbe tett tartalék. Az `allowCrossProvider` értéke alapból ki van kapcsolva. Ha igazra állítod, a fő ágens a listában szereplő másik szolgáltatóra is válthat, ha a CLI telepítve van. A váltás a következő kérésekre érvényes.
