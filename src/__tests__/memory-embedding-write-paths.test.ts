@@ -10,7 +10,7 @@ const AGENT = 'write-path-agent'
 const CHAT = 'test-chat'
 const VECTOR = [0.1, 0.2, 0.3]
 
-type Row = { embedding: string | null; embedding_model: string | null }
+type Row = { embedding: Buffer | null; embedding_model: string | null }
 
 function row(id: number): Row {
   return getDb().prepare('SELECT embedding, embedding_model FROM memories WHERE id = ?').get(id) as Row
@@ -31,8 +31,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function expectStored(id: number) {
   await vi.waitFor(() => {
     const r = row(id)
-    expect(r.embedding).not.toBeNull()
-    expect(JSON.parse(r.embedding as string)).toEqual(VECTOR)
+    expect(r.embedding).toEqual(Buffer.from('cdcccc3dcdcc4c3e9a99993e', 'hex'))
     expect(r.embedding_model).toBe(IDENTITY)
   })
 }

@@ -123,7 +123,7 @@ describe('memories', () => {
       // veletlenszeruen menne at.
       const db = getDb()
       const read = () => (db.prepare('SELECT embedding FROM memories WHERE id = ?')
-        .get(id) as { embedding: string | null }).embedding
+        .get(id) as { embedding: Buffer | null }).embedding
       const deadline = Date.now() + 2000
       while (read() === null && Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 20))
@@ -131,7 +131,8 @@ describe('memories', () => {
 
       const stored = read()
       expect(stored).not.toBeNull()
-      expect(JSON.parse(stored!)).toEqual(vector)
+      expect(Buffer.isBuffer(stored)).toBe(true)
+      expect(vector.map((_, i) => stored!.readFloatLE(i * 4))).toEqual(vector.map(Math.fround))
     } finally {
       globalThis.fetch = realFetch
     }

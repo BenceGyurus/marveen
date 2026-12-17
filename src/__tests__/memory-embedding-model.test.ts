@@ -22,7 +22,7 @@ function seed(content: string, model: string | null, embedding: string = JSON.st
 
 function row(id: number) {
   return getDb().prepare('SELECT embedding, embedding_model FROM memories WHERE id = ?').get(id) as
-    { embedding: string | null; embedding_model: string | null }
+    { embedding: string | Buffer | null; embedding_model: string | null }
 }
 
 let queryVector: number[] = VECTOR
@@ -71,7 +71,7 @@ describe('embedding_model column', () => {
     const cur = seed('current model row', IDENTITY)
     const r = await backfillEmbeddings()
     expect(r.embedded).toBe(1)
-    expect(row(old)).toEqual({ embedding: JSON.stringify([9, 8, 7]), embedding_model: IDENTITY })
+    expect(row(old)).toEqual({ embedding: Buffer.from('00001041000000410000e040', 'hex'), embedding_model: IDENTITY })
     expect(row(cur)).toEqual({ embedding: JSON.stringify(VECTOR), embedding_model: IDENTITY })
   })
 
@@ -102,6 +102,6 @@ describe('embedding_model column', () => {
     const r = await backfillEmbeddings()
     expect(r.embedded).toBe(1) // only the untouched row was stored
     expect(row(raced)).toEqual({ embedding: null, embedding_model: null })
-    expect(row(ok)).toEqual({ embedding: JSON.stringify(VECTOR), embedding_model: IDENTITY })
+    expect(row(ok)).toEqual({ embedding: Buffer.from('cdcccc3dcdcc4c3e9a99993e', 'hex'), embedding_model: IDENTITY })
   })
 })

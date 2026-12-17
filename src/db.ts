@@ -129,23 +129,25 @@ function ensureKanbanClaimSchemaStep(d: Database.Database): boolean {
   return true
 }
 
-// Parsed-embedding cache for vectorSearch. vectorSearch used to SELECT * every embedded
-// memory and JSON.parse each vector (~16 KB of JSON text) on EVERY call, synchronously:
-// on a store with ~8400 vectors that held the event loop for 0.8-2.2 s per call, and
-// memory recall runs it on every inbound message. The parsed vectors live
-// here, keyed by memory id and fingerprinted by octet_length(embedding), which SQLite
-// reads from the record header without loading the value. Every in-process write of an
-// embedding also drops its entry (forgetCachedEmbedding), and initDatabase() and
-// clearMemoryCache() empty the cache. A tool that rewrites vectors from OUTSIDE this
-// process is caught by the fingerprint in the normal case (a different vector almost
-// always has a different JSON byte length) and in every case by a restart. Declared
-// above initDatabase so no code path can reach it inside its temporal dead zone.
-// vec: the stored text parsed to an array of plain numbers (the normal case).
-// Otherwise vec is null and `parsed` holds whatever JSON.parse returned, or `failed`
-// says it threw; such a row is scored by the old code verbatim (see vectorSearch).
-type CachedEmbedding = { len: number; vec: Float64Array | null; parsed: unknown; failed: boolean; norm: number }
+// Cache decoded vectors and norms independently of the memory listing cache.
+type CachedEmbedding = {
+  len: number
+  vec: Float32Array | Float64Array | null
+  parsed: unknown
+  failed: boolean
+  normSq: number
+  bytes: number
+}
 const embeddingCache = new Map<number, CachedEmbedding>()
-const EMBEDDING_CACHE_MAX = 200_000
+const EMBEDDING_CACHE_MAX_BYTES = 32 * 1024 * 1024
+let embeddingCacheBytes = 0
+let embeddingCacheDataVersion: number | undefined
+
+function clearEmbeddingCache(): void {
+  embeddingCache.clear()
+  embeddingCacheBytes = 0
+  embeddingCacheDataVersion = undefined
+}
 
 /**
  * Memory columns excluding the ~16 KB JSON embedding text (replaced with NULL)
@@ -163,7 +165,21 @@ const MEMORY_SELECT_COLS_M =
 function embedIdentity(): string {
   return EMBED_DIMS > 0 ? `${EMBED_MODEL}@${EMBED_DIMS}` : EMBED_MODEL
 }
-export function forgetCachedEmbedding(id: number | bigint): void { embeddingCache.delete(Number(id)) }
+export function forgetCachedEmbedding(id: number | bigint): void {
+  const key = Number(id)
+  const entry = embeddingCache.get(key)
+  if (entry && embeddingCache.delete(key)) embeddingCacheBytes -= entry.bytes
+}
+
+function cacheEmbedding(id: number, entry: CachedEmbedding): void {
+  forgetCachedEmbedding(id)
+  if (entry.bytes > EMBEDDING_CACHE_MAX_BYTES) return
+  while (embeddingCacheBytes + entry.bytes > EMBEDDING_CACHE_MAX_BYTES) {
+    forgetCachedEmbedding(embeddingCache.keys().next().value!)
+  }
+  embeddingCache.set(id, entry)
+  embeddingCacheBytes += entry.bytes
+}
 /** Exposed for tests only. */
 export function getEmbeddingCacheSize(): number { return embeddingCache.size }
 
@@ -255,7 +271,7 @@ function ensureMemoryFts(): void {
 }
 
 export function initDatabase(dbPathOverride?: string): void {
-  embeddingCache.clear() // ids are per database: a re-init (tests, ':memory:') must not reuse vectors
+  clearMemoryCache() // IDs and cached listings belong to the previous database.
   const useOverride = dbPathOverride !== undefined
   const isMemory = dbPathOverride === ':memory:'
   if (!useOverride) mkdirSync(STORE_DIR, { recursive: true })
@@ -659,7 +675,7 @@ export function initDatabase(dbPathOverride?: string): void {
     ensureMemoryFts()
   }).immediate()
 
-  // Migration: embedding column for vector search
+  // SQLite's TEXT affinity preserves BLOB bindings. Keep the legacy schema and JSON rows.
   try {
     db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT')
   } catch {
@@ -2570,7 +2586,7 @@ export interface Memory {
   category: string  // 'hot' | 'warm' | 'cold' | 'shared'
   auto_generated: number
   keywords: string | null
-  embedding: string | null
+  embedding: string | Buffer | null
   /** Unix seconds when the author took it back; null while it stands. */
   retracted_at?: number | null
   /** Comma-separated ids this row replaced (and retracted); null when none. */
@@ -2596,17 +2612,7 @@ export function saveMemory(
   // The row now lands in the owner's list, so a cached copy of that list is stale.
   memoryCacheInvalidate(agentId)
 
-  // Fire-and-forget embedding, same as saveAgentMemory. Without this the rows
-  // written through THIS path stayed unvectorised for good: the nightly daily
-  // log digest (memory.ts, "[Napi naplo ...]") is saved here, so every night
-  // one memory was missing from semantic search until the Dream Engine
-  // backfilled it by hand.
-  generateEmbedding(content).then(emb => {
-    if (emb) {
-      db.prepare('UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ?').run(JSON.stringify(emb), embedIdentity(), id, content, null)
-      forgetCachedEmbedding(id)
-    }
-  }).catch(() => {})
+  scheduleEmbedding(id, content, undefined)
 }
 
 // Build a safe FTS5 MATCH expression from a free-form user query.
@@ -2970,7 +2976,7 @@ function memoryCacheInvalidate(agentId: string): void {
 /** Exposed for tests and diagnostics only. */
 export function clearMemoryCache(): void {
   memoryCache.clear()
-  embeddingCache.clear()
+  clearEmbeddingCache()
 }
 
 /** Exposed for tests only. */
@@ -2990,7 +2996,7 @@ export function saveAgentMemory(
   // A new 'shared' row joins EVERY agent's list, not just the author's, so
   // evicting the author alone would leave every other agent serving a list
   // that is missing it. Same call the update path makes, for the same reason.
-  if (category === 'shared') clearMemoryCache()
+  if (category === 'shared') memoryCache.clear()
   else memoryCacheInvalidate(agentId)
 
   scheduleEmbedding(id, content, keywords)
@@ -3016,14 +3022,27 @@ function insertMemoryRow(
   return Number(info.lastInsertRowid)
 }
 
-// Fire-and-forget: generate the embedding asynchronously. A backend that is
-// down leaves the column NULL and the existing backfill picks the row up later.
+function storeEmbedding(
+  connection: Database.Database, identity: string, id: number, content: string, keywords: string | null, vector: number[],
+): boolean {
+  if (db !== connection) return false
+  const blob = Buffer.allocUnsafe(vector.length * 4)
+  for (let i = 0; i < vector.length; i++) {
+    if (!Number.isFinite(Math.fround(vector[i]))) return false
+    blob.writeFloatLE(vector[i], i * 4)
+  }
+  const stored = connection.prepare(
+    'UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ? AND retracted_at IS NULL',
+  ).run(blob, identity, id, content, keywords).changes > 0
+  if (stored) forgetCachedEmbedding(id)
+  return stored
+}
+
+// Fire-and-forget. A failed request leaves the row for backfill.
 function scheduleEmbedding(id: number, content: string, keywords: string | undefined): void {
-  generateEmbedding(content + (keywords ? ' ' + keywords : '')).then(emb => {
-    if (emb) {
-      db.prepare('UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ?').run(JSON.stringify(emb), embedIdentity(), id, content, keywords ?? null)
-      forgetCachedEmbedding(id)
-    }
+  const connection = db
+  generateEmbedding(content + (keywords ? ' ' + keywords : '')).then(embedding => {
+    if (embedding) storeEmbedding(connection, embedIdentity(), id, content, keywords ?? null, embedding)
   }).catch(() => {})
 }
 
@@ -3177,7 +3196,7 @@ export function deleteMemoryById(id: number): boolean {
   })()
   forgetCachedEmbedding(id)
   // A shared row is listed for every agent, so evicting one owner is not enough.
-  if (before.category === 'shared') clearMemoryCache()
+  if (before.category === 'shared') memoryCache.clear()
   else if (before.agent_id) memoryCacheInvalidate(before.agent_id)
   return true
 }
@@ -3201,8 +3220,9 @@ export function retractMemory(id: number, agentId: string): RetractOutcome {
   const row = db.prepare('SELECT agent_id, category, retracted_at FROM memories WHERE id = ?').get(id) as
     { agent_id: string; category: string; retracted_at: number | null } | undefined
   if (done.changes === 1) {
+    forgetCachedEmbedding(id)
     // Listings are cached; a retracted row must leave them now, not after the TTL.
-    if (row?.category === 'shared') clearMemoryCache()
+    if (row?.category === 'shared') memoryCache.clear()
     else memoryCacheInvalidate(agentId)
     return 'retracted'
   }
@@ -3323,7 +3343,7 @@ export function updateMemory(id: number, content: string, category?: string, age
     if (before?.category === 'shared' || category === 'shared') {
       // A shared row is listed for every agent, so evicting one owner is not
       // enough. Same blunt call the DELETE route makes, for the same reason.
-      clearMemoryCache()
+      memoryCache.clear()
     } else {
       if (before?.agent_id) memoryCacheInvalidate(before.agent_id)
       if (agentId && agentId !== before?.agent_id) memoryCacheInvalidate(agentId)
@@ -3337,6 +3357,7 @@ export function updateMemory(id: number, content: string, category?: string, age
     // guarded by `content = ? AND keywords IS ?`, so a slow reply for text
     // that has been edited again in the meantime is discarded, not stored.
     if (embeddedTextChanged) {
+      forgetCachedEmbedding(id)
       scheduleEmbedding(id, content, keywords !== undefined ? keywords : (before?.keywords ?? undefined))
     }
   }
@@ -3539,7 +3560,7 @@ export function backfillDailyLogMemories(opts: { apply: boolean; reject?: (conte
       logger.warn({ err: (err as Error)?.message, dailyLogId: row.id }, 'daily-log backfill: mirror insert failed')
     }
   }
-  if (result.created > 0) clearMemoryCache()
+  if (result.created > 0) memoryCache.clear()
   return result
 }
 
@@ -7451,7 +7472,7 @@ export async function generateEmbedding(text: string, kind: 'query' | 'document'
     // working.
     if (resp.ok === false) throw new EmbedHttpError(Number(resp.status))
     const data = await resp.json() as { embedding?: number[] }
-    if (!data.embedding || data.embedding.length === 0) return null
+    if (!Array.isArray(data.embedding) || data.embedding.length === 0 || !data.embedding.every(Number.isFinite)) return null
     embeddingBackendWarned = false
     lastEmbedFailure = null
     // Matryoshka truncation. Only ever CUT, never pad: slicing a vector that is
@@ -7578,6 +7599,59 @@ interface VectorHit {
   similarity: number
 }
 
+function decodeStoredEmbedding(stored: string | Buffer, len: number): CachedEmbedding {
+  let vec: Float32Array | Float64Array | null = null
+  let parsed: unknown
+  let failed = false
+  let normSq = 0
+  if (Buffer.isBuffer(stored)) {
+    if (stored.length === 0 || stored.length % 4 !== 0) {
+      failed = true
+    } else {
+      vec = new Float32Array(stored.length / 4)
+      for (let i = 0; i < vec.length; i++) {
+        const value = stored.readFloatLE(i * 4)
+        if (!Number.isFinite(value)) {
+          vec = null
+          failed = true
+          break
+        }
+        vec[i] = value
+        normSq += value * value
+      }
+    }
+  } else {
+    try { parsed = JSON.parse(stored) } catch { failed = true }
+    if (!failed && Array.isArray(parsed) && parsed.every(x => typeof x === 'number')) {
+      // Preserve the arithmetic and ranking of already stored JSON vectors.
+      vec = Float64Array.from(parsed as number[])
+      for (let i = 0; i < vec.length; i++) normSq += vec[i] * vec[i]
+      parsed = undefined
+    }
+  }
+  // Estimate the entry and Map overhead, plus the typed array or legacy JS data.
+  const bytes = 128 + (vec?.byteLength ?? (parsed === undefined ? 0 : len * 8))
+  return { len, vec, parsed, failed, normSq, bytes }
+}
+
+function scoreStoredEmbedding(entry: CachedEmbedding, query: number[], normQ: number): number | undefined {
+  if (entry.vec === null) {
+    // Preserve the old handling of malformed and non-numeric JSON vectors.
+    if (entry.failed) return 0
+    try {
+      const emb = entry.parsed as number[]
+      if (emb.length !== query.length) return undefined
+      return cosineSimilarity(query, emb)
+    } catch {
+      return 0
+    }
+  }
+  if (entry.vec.length !== query.length) return undefined
+  let dot = 0
+  for (let i = 0; i < query.length; i++) dot += query[i] * entry.vec[i]
+  return dot / (normQ * Math.sqrt(entry.normSq))
+}
+
 function vectorSearch(
   agentId: string,
   queryEmbedding: number[],
@@ -7600,79 +7674,52 @@ function vectorSearch(
     `SELECT id, octet_length(embedding) AS elen FROM memories WHERE embedding IS NOT NULL AND (embedding_model IS NULL OR embedding_model = ?) AND (agent_id = ? OR category = 'shared')${category ? ' AND category = ?' : ''} AND retracted_at IS NULL${dt.sql}`
   ).all(embedIdentity(), agentId, ...(category ? [category] : []), ...dt.params) as { id: number; elen: number }[]
 
-  // Parse only what is new or changed since the last call.
-  let getVec: Database.Statement | null = null
-  const live: { id: number; entry: CachedEmbedding }[] = []
-  for (const c of cands) {
-    let entry = embeddingCache.get(c.id)
-    if (!entry || entry.len !== c.elen) {
-      getVec ??= db.prepare('SELECT embedding, octet_length(embedding) AS elen FROM memories WHERE id = ?')
-      const r = getVec.get(c.id) as { embedding: string | null; elen: number } | undefined
-      if (!r || r.embedding == null) { embeddingCache.delete(c.id); continue }
-      // A vector that does not parse keeps its former treatment: scored 0, not dropped.
-      let vec: Float64Array | null = null
-      let parsed: unknown = undefined
-      let failed = false
-      let normSq = 0
-      try { parsed = JSON.parse(r.embedding) } catch { failed = true }
-      if (!failed && Array.isArray(parsed) && parsed.every(x => typeof x === 'number')) {
-        vec = Float64Array.from(parsed as number[])
-        for (let i = 0; i < vec.length; i++) normSq += vec[i] * vec[i]
-        parsed = undefined
-      }
-      entry = { len: r.elen, vec, parsed, failed, norm: Math.sqrt(normSq) }
-      // The bound holds at every insert, not only between calls.
-      if (embeddingCache.size >= EMBEDDING_CACHE_MAX) embeddingCache.clear()
-      embeddingCache.set(c.id, entry)
-    }
-    live.push({ id: c.id, entry })
+  // A BLOB rewrite can keep the same length. Local writers evict by row ID,
+  // and data_version detects commits through other SQLite connections.
+  const dataVersion = db.pragma('data_version', { simple: true }) as number
+  if (embeddingCacheDataVersion !== dataVersion) {
+    clearEmbeddingCache()
+    embeddingCacheDataVersion = dataVersion
   }
 
-  // A vector written by a DIFFERENT model has a different length, and the
-  // cosine loop walks the QUERY's length: the missing entries read as undefined
-  // and the score comes back NaN. NaN compares false against everything, so it
-  // neither sorts to the top nor raises -- the search quietly returns junk.
-  // Drop the mismatches instead, so a half-migrated table degrades to "fewer
-  // results" rather than "wrong results". The score is cosineSimilarity's,
-  // bit for bit: each sum is accumulated in index order, as there.
-  let normQ = 0
-  for (let i = 0; i < queryEmbedding.length; i++) normQ += queryEmbedding[i] * queryEmbedding[i]
-  const sqrtNormQ = Math.sqrt(normQ)
-  const scored: { id: number; similarity: number }[] = []
-  const similarities: number[] = []
-  for (let k = 0; k < live.length; k++) {
-    const { id, entry } = live[k]
-    if (entry.vec === null) {
-      // Anything but an array of numbers (never written by this code): the old
-      // per-row code verbatim, so its result, including a throw scored 0, is unchanged.
-      if (entry.failed) {
-        scored.push({ id, similarity: 0 })
-        similarities.push(0)
-        continue
-      }
-      try {
-        const emb = entry.parsed as number[]
-        if (emb.length !== queryEmbedding.length) continue
-        const sim = cosineSimilarity(queryEmbedding, emb)
-        scored.push({ id, similarity: sim })
-        similarities.push(sim)
-      } catch {
-        scored.push({ id, similarity: 0 })
-        similarities.push(0)
-      }
+  let sumQ = 0
+  for (const component of queryEmbedding) sumQ += component * component
+  const normQ = Math.sqrt(sumQ)
+  type Score = { id: number; similarity: number }
+  const scores = new Array<Score | undefined>(cands.length)
+  const misses: number[] = []
+  // Score the cache hits first so a scan larger than the cache can only evict
+  // entries already used by this query. Preserve SQL order for tied rankings.
+  for (let i = 0; i < cands.length; i++) {
+    const { id, elen } = cands[i]
+    const entry = embeddingCache.get(id)
+    if (!entry || entry.len !== elen) {
+      misses.push(i)
       continue
     }
-    if (entry.vec.length !== queryEmbedding.length) continue
-    let dot = 0
-    for (let i = 0; i < queryEmbedding.length; i++) dot += queryEmbedding[i] * entry.vec[i]
-    const sim = dot / (sqrtNormQ * entry.norm)
-    scored.push({ id, similarity: sim })
-    similarities.push(sim)
+    const similarity = scoreStoredEmbedding(entry, queryEmbedding, normQ)
+    if (similarity !== undefined) scores[i] = { id, similarity }
   }
+  if (misses.length > 0) {
+    const getVec = db.prepare('SELECT embedding, octet_length(embedding) AS elen FROM memories WHERE id = ?')
+    for (const i of misses) {
+      const { id } = cands[i]
+      const r = getVec.get(id) as { embedding: string | Buffer | null; elen: number } | undefined
+      if (!r || r.embedding == null) {
+        forgetCachedEmbedding(id)
+        continue
+      }
+      const entry = decodeStoredEmbedding(r.embedding, r.elen)
+      const similarity = scoreStoredEmbedding(entry, queryEmbedding, normQ)
+      if (similarity !== undefined) scores[i] = { id, similarity }
+      cacheEmbedding(id, entry)
+    }
+  }
+  const scored = scores.filter((score): score is Score => score !== undefined)
 
   // The floor comes from EVERY scored row, before the cut to `limit`: the
   // plateau is a property of the corpus, not of the top of the list.
-  const floor = vectorSimilarityFloor(similarities)
+  const floor = vectorSimilarityFloor(scored.map(score => score.similarity))
   scored.sort((a, b) => b.similarity - a.similarity)
   const top = scored.slice(0, limit)
   if (top.length === 0) return { hits: [], floor }
@@ -7810,7 +7857,9 @@ export interface BackfillResult {
 }
 
 export async function backfillEmbeddings(): Promise<BackfillResult> {
-  const rows = db.prepare('SELECT id, content, keywords FROM memories WHERE (embedding IS NULL OR (embedding_model IS NOT NULL AND embedding_model != ?)) AND retracted_at IS NULL').all(embedIdentity()) as { id: number; content: string; keywords: string | null }[]
+  const connection = db
+  const identity = embedIdentity()
+  const rows = connection.prepare('SELECT id, content, keywords FROM memories WHERE (embedding IS NULL OR (embedding_model IS NOT NULL AND embedding_model != ?)) AND retracted_at IS NULL').all(identity) as { id: number; content: string; keywords: string | null }[]
   let count = 0
   // The failure fields of an EARLIER run must not decorate this run's warning: an empty 200 answer returns null
   // without touching them, so without the reset a stale errName / httpStatus would be reported as the cause.
@@ -7821,9 +7870,7 @@ export async function backfillEmbeddings(): Promise<BackfillResult> {
     if (emb) {
       // The write only lands if the row still holds the text that was embedded; an
       // edit in between leaves the vector NULL for the next backfill round.
-      const stored = db.prepare('UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ?').run(JSON.stringify(emb), embedIdentity(), row.id, row.content, row.keywords).changes > 0
-      forgetCachedEmbedding(row.id)
-      if (stored) count++
+      if (storeEmbedding(connection, identity, row.id, row.content, row.keywords, emb)) count++
     }
     // Small delay to not overwhelm Ollama
     await new Promise(r => setTimeout(r, 100))

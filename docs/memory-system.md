@@ -23,7 +23,7 @@ A memóriák **salience decay**-en mennek át: ami sokáig nincs használva, hal
 
 ### Tárolás és tier-ek
 
-SQLite (`store/`), FTS5 indexszel. Minden emlék: tartalom + tier + kulcsszavak + időbélyegek + opcionális embedding (JSON-szövegként a `memories.embedding` oszlopban, mellette az `embedding_model` oszlop mondja meg, melyik modell írta). A dimenzió a modelltől függ: az alapértelmezett `nomic-embed-text` 768, a `bge-m3` 1024; az `EMBED_DIMS` csak vágni tud (Matryoshka), kiegészíteni nem.
+SQLite (`store/`), FTS5 indexszel. Minden emlék: tartalom + tier + kulcsszavak + időbélyegek + opcionális embedding (little-endian Float32 BLOB a `memories.embedding` oszlopban, a régi JSON-vektorok is olvashatók. Az `embedding_model` oszlop jelzi, melyik modell írta). A dimenzió a modelltől függ: az alapértelmezett `nomic-embed-text` 768, a `bge-m3` 1024; az `EMBED_DIMS` csak vágni tud (Matryoshka), kiegészíteni nem.
 
 | Tier | Mikor | Példa |
 |------|-------|-------|

@@ -29,9 +29,9 @@ function seedMemory(content: string, keywords: string | null = 'seed-kw'): numbe
   return Number(info.lastInsertRowid)
 }
 
-function readEmbedding(id: number): string | null {
+function readEmbedding(id: number): string | Buffer | null {
   return (getDb().prepare('SELECT embedding FROM memories WHERE id = ?').get(id) as
-    { embedding: string | null }).embedding
+    { embedding: string | Buffer | null }).embedding
 }
 
 describe('updateMemory invalidates the stale embedding', () => {
@@ -100,7 +100,13 @@ describe('updateMemory re-embeds the new text asynchronously', () => {
     expect(updateMemory(id, 'After the edit')).toBe(true)
     // Synchronously the stale vector is gone (the write never waits on Ollama).
     expect(readEmbedding(id)).toBeNull()
-    await vi.waitFor(() => expect(readEmbedding(id)).toBe(JSON.stringify(FRESH)))
+    await vi.waitFor(() => {
+      const stored = readEmbedding(id)
+      expect(Buffer.isBuffer(stored)).toBe(true)
+      if (Buffer.isBuffer(stored)) {
+        expect(FRESH.map((_, i) => stored.readFloatLE(i * 4))).toEqual(FRESH.map(Math.fround))
+      }
+    })
     // The embedded text is the NEW content plus the kept keywords.
     expect(calls.some(p => p.includes('After the edit') && p.includes('kw-x'))).toBe(true)
   })
