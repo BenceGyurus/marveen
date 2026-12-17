@@ -13,7 +13,8 @@ import { fleetGovernor } from './fleet-governor.js'
 //   - the local part is cached for 60 s.
 
 import { execFile } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync, statfsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdir, stat, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { PROJECT_ROOT, STORE_DIR, MAIN_AGENT_ID, APP_TZ } from '../config.js'
@@ -585,13 +586,24 @@ export function configuredModelWithSource(): { model: string; source: string; ke
   return { model, source: 'szállított alapérték', key: 'default' }
 }
 
-function dirSizeBytes(dir: string, budget = { entries: 50_000 }): number {
+async function dirSizeBytesAsync(dir: string, budget = { entries: 50_000 }): Promise<number> {
   let total = 0
-  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+  const ents = await readdir(dir, { withFileTypes: true })
+  const filePaths: string[] = []
+  const subDirs: string[] = []
+  for (const ent of ents) {
     if (--budget.entries < 0) throw new Error('túl sok fájl a méréshez')
     const p = join(dir, ent.name)
-    if (ent.isDirectory()) total += dirSizeBytes(p, budget)
-    else if (ent.isFile()) total += statSync(p).size
+    if (ent.isDirectory()) subDirs.push(p)
+    else if (ent.isFile()) filePaths.push(p)
+  }
+  const CHUNK = 32
+  for (let i = 0; i < filePaths.length; i += CHUNK) {
+    const stats = await Promise.all(filePaths.slice(i, i + CHUNK).map(p => stat(p)))
+    for (const st of stats) total += st.size
+  }
+  for (const sub of subDirs) {
+    total += await dirSizeBytesAsync(sub, budget)
   }
   return total
 }
@@ -815,11 +827,16 @@ export function liveBlockSpecs(now = Date.now(), channel: StatusChannel = 'teleg
         },
         {
           label: 'Tárhely', source: 'stat, statfs',
-          collect: () => {
-            const fs = statfsSync(STORE_DIR)
-            let store: { bytes: number } | { error: string }
-            try { store = { bytes: dirSizeBytes(STORE_DIR) } } catch (err) { store = { error: err instanceof Error ? err.message : String(err) } }
-            return storageMeasure(getDbFileSizeMb(), store, Number(fs.bavail) * Number(fs.bsize))
+          collect: async () => {
+            const db = getDbFileSizeMb()
+            const [fs, store] = await Promise.all([
+              statfs(STORE_DIR),
+              dirSizeBytesAsync(STORE_DIR).then(
+                bytes => ({ bytes }),
+                err => ({ error: err instanceof Error ? err.message : String(err) }),
+              ),
+            ])
+            return storageMeasure(db, store, Number(fs.bavail) * Number(fs.bsize))
           },
         },
       ],
@@ -830,17 +847,29 @@ export function liveBlockSpecs(now = Date.now(), channel: StatusChannel = 'teleg
 const CACHE_MS = 60_000
 // One cache per channel: a Discord /status must not get the Telegram block cached a minute ago, or the other way.
 const cache = new Map<StatusChannel, { at: number; value: SystemStatus }>()
+const inFlight = new Map<StatusChannel, Promise<SystemStatus>>()
 
 export async function getSystemStatus(opts: { now?: number; specs?: BlockSpec[]; noCache?: boolean; channel?: StatusChannel } = {}): Promise<SystemStatus> {
   const now = opts.now ?? Date.now()
   const channel = opts.channel ?? 'telegram'
   const hit = cache.get(channel)
   if (!opts.noCache && !opts.specs && hit && now - hit.at < CACHE_MS) return hit.value
-  const value = await runCollectors(opts.specs ?? liveBlockSpecs(now, channel), now)
-  if (!opts.specs) cache.set(channel, { at: now, value })
-  return value
+  const pending = inFlight.get(channel)
+  if (!opts.noCache && !opts.specs && pending) return pending
+  const work = (async () => {
+    const value = await runCollectors(opts.specs ?? liveBlockSpecs(now, channel), now)
+    if (!opts.specs) cache.set(channel, { at: now, value })
+    return value
+  })()
+  if (!opts.noCache && !opts.specs) {
+    inFlight.set(channel, work)
+    const clear = () => { if (inFlight.get(channel) === work) inFlight.delete(channel) }
+    void work.then(clear, clear)
+  }
+  return work
 }
 
 export function _resetSystemStatusCacheForTest(): void {
   cache.clear()
+  inFlight.clear()
 }

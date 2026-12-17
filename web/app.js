@@ -1135,11 +1135,6 @@ document.addEventListener('DOMContentLoaded', () => {
   renderNav()
   renderStaticI18n()
 }, { once: true })
-// Fallback if DOMContentLoaded already fired (scripts deferred).
-if (document.readyState !== 'loading') {
-  renderNav()
-  renderStaticI18n()
-}
 
 // ============================================================
 // === Activity (live agent status) ===

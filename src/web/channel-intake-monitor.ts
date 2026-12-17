@@ -342,19 +342,19 @@ export function startChannelIntakeMonitor(projectRoot: string): NodeJS.Timeout {
     // Read run state once at pass start: a new start waits one pass; an agent stopped mid-pass is still probed this pass and dropped on the next.
     const running = withTmuxBatch(() => new Map(names.filter(name => name !== MAIN_AGENT_ID).map(name => [name, isAgentRunning(name)])))
     const listFailed = tmuxBatchListSessionsFailed()
-    for (const name of names) {
+    await Promise.allSettled(names.map(async (name) => {
       // A stopped agent has no poller by design; that is not deafness.
       if (name !== MAIN_AGENT_ID && !running.get(name)) {
         // A failed LOCAL listing is not "stopped": keep the observation, the next successful pass decides.
         if (!listFailed) lastObservation.delete(name)
-        continue
+        return
       }
       try {
         await checkAgentIntake(name, projectRoot)
       } catch (err) {
         logger.debug({ err, agent: name }, 'channel-intake-monitor: check error')
       }
-    }
+    }))
   }
 
   // Offset past channel-monitor (30s) and channel-health-monitor (45s) so the

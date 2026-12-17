@@ -273,8 +273,9 @@ export function resolveAuth(
 
 /** Steps 5-6 (and, on the public listener, the setup session): the browser cookies. */
 function resolveCookieAuth(req: http.IncomingMessage, publicListener: boolean): AuthResult {
-  // 5. Browser-login session cookie.
-  const cookieValue = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME]
+  // 5. Browser-login session cookie + 6. Operator browser session (parsed once).
+  const cookies = parseCookies(req.headers.cookie)
+  const cookieValue = cookies[SESSION_COOKIE_NAME]
   if (cookieValue) {
     const session = resolveSession(cookieValue)
     if (session) {
@@ -291,7 +292,7 @@ function resolveCookieAuth(req: http.IncomingMessage, publicListener: boolean): 
   // 6. Operator browser session (DASHOPERATOR1005). Resolves to the operator
   //    key it was minted from, so the operator gate fences it exactly like the
   //    key itself; last, so an owner session in the same browser always wins.
-  const operatorCookie = parseCookies(req.headers.cookie)[OPERATOR_COOKIE_NAME]
+  const operatorCookie = cookies[OPERATOR_COOKIE_NAME]
   if (operatorCookie) {
     const op = resolveOperatorSession(operatorCookie)
     if (op) return { kind: 'device', device: op.device, deviceId: op.deviceId, scope: 'operator' }
