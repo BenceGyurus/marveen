@@ -216,6 +216,44 @@ function migrateApprovalEventsDecided(): void {
   }
 }
 
+const MEMORY_FTS_UPDATE_TRIGGER = `CREATE TRIGGER memories_au
+  AFTER UPDATE OF id, rowid, _rowid_, oid, content, keywords ON memories
+  WHEN new.id IS NOT old.id OR new.content IS NOT old.content OR new.keywords IS NOT old.keywords
+  BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords);
+    INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords);
+  END`
+
+// Called inside a write transaction so a concurrent writer always sees all three triggers.
+function ensureMemoryFts(): void {
+  const columns = db.pragma('table_info(memories_fts)') as { name: string }[]
+  const rebuild = !columns.some(column => column.name === 'keywords')
+  if (rebuild) {
+    db.exec(`
+      DROP TRIGGER IF EXISTS memories_ai;
+      DROP TRIGGER IF EXISTS memories_ad;
+      DROP TRIGGER IF EXISTS memories_au;
+      DROP TABLE IF EXISTS memories_fts;
+      CREATE VIRTUAL TABLE memories_fts USING fts5(content, keywords, content='memories', content_rowid='id');
+      INSERT INTO memories_fts(memories_fts) VALUES('rebuild');
+    `)
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+      INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords);
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+      INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords);
+    END;
+  `)
+  const updateTrigger = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'memories_au' AND type = 'trigger'")
+    .get() as { sql: string } | undefined
+  if (updateTrigger?.sql !== MEMORY_FTS_UPDATE_TRIGGER) {
+    db.exec('DROP TRIGGER IF EXISTS memories_au')
+    db.exec(MEMORY_FTS_UPDATE_TRIGGER)
+  }
+}
+
 export function initDatabase(dbPathOverride?: string): void {
   embeddingCache.clear() // ids are per database: a re-init (tests, ':memory:') must not reuse vectors
   const useOverride = dbPathOverride !== undefined
@@ -287,31 +325,6 @@ export function initDatabase(dbPathOverride?: string): void {
       created_at INTEGER NOT NULL,
       accessed_at INTEGER NOT NULL
     )
-  `)
-
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-      content,
-      content='memories',
-      content_rowid='id'
-    )
-  `)
-
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-      INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
-    END
-  `)
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.id, old.content);
-    END
-  `)
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.id, old.content);
-      INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
-    END
   `)
 
   db.exec(`
@@ -592,7 +605,7 @@ export function initDatabase(dbPathOverride?: string): void {
   // Rebuilds the table whenever its current schema doesn't include the
   // canonical CHECK -- covers both the legacy ('user_pref'...) and the
   // post-refactor-no-check states, and is idempotent on fresh DBs.
-  try {
+  db.transaction(() => {
     const current = db.prepare("SELECT sql FROM sqlite_master WHERE name='memories'").get() as { sql: string } | undefined
     const hasCanonicalCheck = !!current?.sql?.match(/CHECK\s*\(\s*category\s+IN\s*\(\s*'hot'\s*,\s*'warm'\s*,\s*'cold'\s*,\s*'shared'\s*\)\s*\)/i)
     if (current?.sql && !hasCanonicalCheck) {
@@ -634,37 +647,17 @@ export function initDatabase(dbPathOverride?: string): void {
         DROP TABLE memories;
         ALTER TABLE memories_new RENAME TO memories;
       `)
-      // Recreate FTS and triggers for new schema (now includes keywords)
-      db.exec(`DROP TABLE IF EXISTS memories_fts`)
-      db.exec(`CREATE VIRTUAL TABLE memories_fts USING fts5(content, keywords, content='memories', content_rowid='id')`)
-      db.exec(`DROP TRIGGER IF EXISTS memories_ai`)
-      db.exec(`DROP TRIGGER IF EXISTS memories_ad`)
-      db.exec(`DROP TRIGGER IF EXISTS memories_au`)
-      db.exec(`CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords); END`)
-      db.exec(`CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords); END`)
-      db.exec(`CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords); INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords); END`)
-      db.exec(`INSERT INTO memories_fts(memories_fts) VALUES('rebuild')`)
+      db.exec('DROP TABLE IF EXISTS memories_fts')
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_agent ON memories(agent_id, category)`)
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_agent_created ON memories(agent_id, created_at)`)
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_category_created ON memories(category, created_at)`)
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at)`)
+    } else {
+      const cols = db.pragma('table_info(memories)') as { name: string }[]
+      if (!cols.some(column => column.name === 'keywords')) db.exec('ALTER TABLE memories ADD COLUMN keywords TEXT')
     }
-  } catch (err) {
-    // Previously this silently swallowed every error which masked the
-    // CHECK-constraint drop that Bug #2 described. Log loudly instead so
-    // a broken migration is obvious in the dashboard log.
-    const msg = err instanceof Error ? err.message : String(err)
-    if (!/already exists/i.test(msg)) {
-      console.error('[db] memories migration failed:', msg)
-    }
-  }
-
-  // If the table already has the new schema but no keywords column (edge case)
-  try {
-    db.exec('ALTER TABLE memories ADD COLUMN keywords TEXT')
-  } catch {
-    // column already exists
-  }
+    ensureMemoryFts()
+  }).immediate()
 
   // Migration: embedding column for vector search
   try {
@@ -722,8 +715,7 @@ export function initDatabase(dbPathOverride?: string): void {
   // Stamp updated_at on CONTENT-shaped updates only. Maintenance writes
   // (salience decay, accessed_at bumps, embedding backfills) must NOT stamp,
   // or updated_at would degrade into "last decay time". A separate trigger
-  // rather than extending memories_au: that one is the FTS-sync contract and
-  // fires on every update by design.
+  // from memories_au, which only maintains the FTS index.
   // Recursion safety under PRAGMA recursive_triggers=ON: the inner UPDATE
   // changes updated_at, so the re-fired trigger fails the
   // `new.updated_at IS old.updated_at` guard and stops. A writer that sets
