@@ -1,3 +1,4 @@
+import type { Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 
@@ -467,7 +468,7 @@ export function toMcpTools(tools: ToolDefinition[]) {
     description: tool.description,
     // zod-to-json-schema >=3.25 types its param from "zod/v3"; comparing that to
     // our "zod" ZodType recurses until tsc gives up (TS2589). Same runtime class.
-    inputSchema: zodToJsonSchema(tool.schema as unknown as Parameters<typeof zodToJsonSchema>[0]),
+    inputSchema: { ...zodToJsonSchema(tool.schema as unknown as Parameters<typeof zodToJsonSchema>[0]), type: "object" } as Tool["inputSchema"],
     annotations: tool.annotations,
   }));
 }
