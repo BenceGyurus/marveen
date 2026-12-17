@@ -1,3 +1,4 @@
+import { isHeadlessAgent } from './headless-runner.js'
 import { tmuxStderr } from './tmux-stderr.js'
 import { writeMainExtraPluginsSettings } from './main-extra-plugins-settings.js'
 import { getCliTypeForModel, stripCliModelPrefix, prepareWorkspaceForCli, resolveHeadroomLauncher, type CliType } from '../cli-detector.js'
@@ -1251,14 +1252,22 @@ export function buildMainSessionRespawnCmd(opts: {
   const cliType = getCliTypeForModel(opts.model)
   if (cliType === 'codex' || cliType === 'agy') {
     const cleanModel = stripCliModelPrefix(opts.model)
+    const telegramConfigured = opts.channelStateEnv.name === 'TELEGRAM_STATE_DIR' && primaryReady
+    const telegramState = telegramConfigured
+      ? `&& export TELEGRAM_STATE_DIR=${shSingleQuote(opts.channelStateEnv.dir)}`
+      : '&& unset TELEGRAM_STATE_DIR'
+    const telegramCodexConfig = telegramConfigured
+      ? `-c ${shSingleQuote('mcp_servers.marveen_telegram.env_vars=["TELEGRAM_STATE_DIR"]')} `
+      : ''
     const launcher = cliType === 'codex'
-      ? `${resolveHeadroomLauncher('codex', opts.codexPath || codexBin())} ${opts.continueSession ? 'resume --last ' : ''}--dangerously-bypass-approvals-and-sandbox${cleanModel ? ` -m ${shSingleQuote(cleanModel)}` : ''}`
+      ? `${resolveHeadroomLauncher('codex', opts.codexPath || codexBin())} ${telegramCodexConfig}${opts.continueSession ? 'resume --last ' : ''}--dangerously-bypass-approvals-and-sandbox${cleanModel ? ` -m ${shSingleQuote(cleanModel)}` : ''}`
       : `${resolveHeadroomLauncher('agy', opts.agyPath || agyBin())} ${opts.continueSession ? '--continue ' : ''}--dangerously-skip-permissions${cleanModel ? ` --model ${shSingleQuote(cleanModel)}` : ''}`
     return [
       venvPathLine,
       '&& export CLAUDE_CODE_DISABLE_AGENT_VIEW=1',
       `&& ${ROOT_SANDBOX_ENV}`,
-      '&& unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY',
+      '&& unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY MARVEEN_HEADLESS_TELEGRAM',
+      telegramState,
       `&& ${launcher}`,
     ].join(' ')
   }
@@ -3135,7 +3144,7 @@ export function startChannelPluginMonitor(): NodeJS.Timeout | null {
     // session state changes inside -- the loop only builds the target list.
     withTmuxBatch(() => {
       for (const a of listAgentNames()) {
-        if (isAgentRunning(a) && agentHasChannel(a)) {
+        if (!isHeadlessAgent(a) && isAgentRunning(a) && agentHasChannel(a)) {
           targets.push({
             session: agentSessionName(a),
             isMarveen: false,
@@ -3199,7 +3208,7 @@ export function startChannelPluginMonitor(): NodeJS.Timeout | null {
     // isAgentRunning() pass reads the identical query, answered once.
     withTmuxBatch(() => {
       for (const a of listAgentNames()) {
-        if (agentHasChannel(a) || !readAgentWorksourceChannel(a) || readAgentRemoteHost(a) || !isAgentRunning(a)) continue
+        if (isHeadlessAgent(a) || agentHasChannel(a) || !readAgentWorksourceChannel(a) || readAgentRemoteHost(a) || !isAgentRunning(a)) continue
         menuTargets.push({ session: agentSessionName(a), isMarveen: false, agentName: a, gateOnly: true })
       }
     })

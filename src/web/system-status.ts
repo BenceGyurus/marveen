@@ -1,3 +1,4 @@
+import { fleetGovernor } from './fleet-governor.js'
 // /status collector (CMD920 3.5): every row is MEASURED and names its source.
 //
 // Rules:
@@ -803,6 +804,13 @@ export function liveBlockSpecs(now = Date.now(), channel: StatusChannel = 'teleg
             }))
             const found = results.filter((r): r is string => r !== null)
             return found.length ? found.join(' · ') : 'nincs CLI telepítve'
+          },
+        },
+        {
+          label: 'Headless Governor', source: 'fleetGovernor.getStats()',
+          collect: () => {
+            const g = fleetGovernor.getStats()
+            return `aktív ${g.activeCount}/${g.maxConcurrent} · várólista ${g.queuedCount} · szabad RAM ${g.availableMemMb}/${g.totalMemMb} MB (${g.cpus} vCPU)`
           },
         },
         {

@@ -1878,7 +1878,7 @@ export function detectPaneState(
   const paneLines = pane.split('\n')
 
   // Deterministic status marker emitted by headless (non-tmux) codex/agy agents.
-  const headlessMatch = /^\[marveen-headless:(busy|idle)\b/m.exec(liveTailRegion(paneLines, 5))
+  const headlessMatch = /^\[marveen-headless:(busy|idle)\]$/.exec(pane.trimEnd().split('\n').at(-1) ?? '')
   if (headlessMatch) return headlessMatch[1] as PaneState
 
   // Spinner / token-counter busy signals, scoped to the live bottom region.

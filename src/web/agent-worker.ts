@@ -32,6 +32,7 @@ import { shouldRunBackgroundServices, ALLOW_SECOND_INSTANCE_SERVICES_KEY } from 
 import { exactTmuxTarget } from '../tmux-target.js'
 import { injectDbWriteGate, injectEmailSendGate, pythonHookCommand, isUnsafeHookCommand, EMAIL_GATE_MATCHER, failClosedGateRun, gateHookHandler } from './agent-scaffold.js'
 import { markFailClosedHandlers } from './hook-fail-closed.js'
+import { runHeadlessWorkerTurn, shouldUseHeadlessMode } from './headless-runner.js'
 
 // =============================================================================
 // Interactive-tmux agent worker (jun.15 subscription migration).
@@ -1212,6 +1213,7 @@ export function startWorkerSession(): void {
   if (!workerStartAllowed()) return
   for (const ctx of workerContexts()) {
     const cli = getCliTypeForModel(workerRequestModel(ctx))
+    if (shouldUseHeadlessMode(cli)) continue
     if (cli === 'claude' && !tryResolveFromPath('claude')) continue
     startWorkerSessionFor(ctx)
   }
@@ -1550,6 +1552,32 @@ export async function runViaWorker(
 ): Promise<{ text: string | null; error?: string; authFailed?: boolean }> {
   const p = priority ?? classifyPriority(message)
   const ctx = p === 'fast' ? ctxFast : ctxSlow
+
+  // Lightweight headless path for non-Claude CLIs (codex / agy): no persistent
+  // tmux worker session or idle TUI memory overhead.
+  const workerModel = workerRequestModel(ctx)
+  const workerCliType = getCliTypeForModel(workerModel)
+  if (shouldUseHeadlessMode(workerCliType) && (workerCliType === 'codex' || workerCliType === 'agy')) {
+    if (!workerStartAllowed()) return { text: null, error: 'Worker disabled for this dashboard instance' }
+    if (workerOauthDecision(ctx).kind !== 'unset') {
+      return { text: null, error: 'The configured worker OAuth token requires Claude Code' }
+    }
+    mkdirSync(ctx.home, { recursive: true, mode: 0o700 })
+    syncCliMcpConfig(workerCliType, workerMcpConfigPath(ctx))
+    const res = await runHeadlessWorkerTurn({
+      cliType: workerCliType,
+      model: workerModel,
+      dir: ctx.home,
+      prompt: message,
+      timeoutMs,
+      priority: p === 'fast' ? 'normal' : 'low',
+    })
+    return {
+      text: res.ok && res.text ? res.text : null,
+      error: res.error,
+    }
+  }
+
   return withWorkerLockFor(ctx, async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const r = await runWorkerAttempt(ctx, message, timeoutMs)

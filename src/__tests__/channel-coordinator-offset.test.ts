@@ -110,6 +110,16 @@ describe('processBatch offset', () => {
     expect(processBatch([upd(10), ignored])).toEqual({ offset: 11, stalled: false })
   })
 
+  it('advances past an unauthorized update without recording it for delivery', () => {
+    const unauthorized = { ...upd(11), message: { ...upd(11).message, chat: { id: 700 }, from: { id: 700 } } }
+    expect(processBatch([upd(10), unauthorized], {
+      access: { dmPolicy: 'allowlist', allowFrom: ['42'] },
+    })).toEqual({ offset: 11, stalled: false })
+    expect(probe(10)).toBe(false)
+    expect(probe(11)).toBe(true)
+    expect(messageCount()).toBe(1)
+  })
+
   it('T6 a failing handoff does not stop the batch', () => {
     let n = 0
     vi.mocked(ingest.createHandoffMessage).mockImplementation((c: string) => {
@@ -190,14 +200,17 @@ describe('runLoop persists only the offset processBatch returns (source pin)', (
   }
 
   // The pinned shape: processBatch is destructured exactly once, and the first
-  // non-blank line after it persists exactly the returned offset, nothing else.
+  // non-blank line after the call closes persists exactly its returned offset.
   function batchOffsetComesStraightFromProcessBatch(body: string): boolean {
     const stripped = stripLineComments(body)
-    const call = 'const { offset, stalled } = processBatch(updates)'
+    const call = 'const { offset, stalled } = processBatch(updates'
     if (countOccurrences(collapse(stripped), call) !== 1) return false
     const lines = stripped.split('\n').map(collapse)
     const callIdx = lines.findIndex((line) => line.includes(call))
-    for (const next of lines.slice(callIdx + 1)) {
+    const callEnd = lines[callIdx]?.endsWith(')') ? callIdx
+      : lines.findIndex((line, idx) => idx > callIdx && line === '})')
+    if (callEnd === -1) return false
+    for (const next of lines.slice(callEnd + 1)) {
       if (next === '') continue // a line that was only a comment
       return next === 'if (offset != null) setOffset(SOURCE, offset)'
     }

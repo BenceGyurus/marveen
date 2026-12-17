@@ -34,7 +34,12 @@ import { execFile, execFileSync } from 'node:child_process'
 import { logger } from './logger.js'
 import { isSettingOn } from './setting-flag.js'
 import { getEffectiveSettingValue } from './settings-store.js'
-import { PROJECT_ROOT, MAIN_AGENT_ID, CHANNEL_PROVIDER, BOT_NAME } from './config.js'
+import { PROJECT_ROOT, MAIN_AGENT_ID, CHANNEL_PROVIDER, BOT_NAME, ALLOWED_CHAT_ID } from './config.js'
+import { parseEnvContent } from './env-parse.js'
+import { channelStateDir } from './channel-provider.js'
+import { resolveConfiguredMainCliType } from './cli-detector.js'
+import { cacheTelegramImages } from './channel-coordinator/images.js'
+import type { CachedTelegramImage } from '../scripts/telegram-image-cache.mjs'
 import { getUpdates, probeHighWater, mapUpdate, TelegramApiError } from './channel-coordinator/telegram-client.js'
 import { probeNativeChannelDown } from './channel-coordinator/liveness.js'
 import {
@@ -114,27 +119,57 @@ export function inNative409Cooldown(confirmedUpUntilMs: number, nowMs: number): 
 
 // ---- token --------------------------------------------------------------
 
-// Read the bot token from the coordinator's own STATE_DIR/.env (chmod 0600),
-// falling back to the process env for local dev. NEVER log the token.
-function readToken(): string {
-  const fromEnv = process.env['TELEGRAM_BOT_TOKEN']
-  if (fromEnv) return fromEnv
-  const envPath = join(STATE_DIR, '.env')
+function fileToken(path: string): string | undefined {
   try {
-    const content = readFileSync(envPath, 'utf-8')
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith('#')) continue
-      const eq = trimmed.indexOf('=')
-      if (eq === -1) continue
-      if (trimmed.slice(0, eq).trim() === 'TELEGRAM_BOT_TOKEN') {
-        let v = trimmed.slice(eq + 1).trim()
-        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1)
-        return v
-      }
+    return parseEnvContent(readFileSync(path, 'utf8'), ['TELEGRAM_BOT_TOKEN']).TELEGRAM_BOT_TOKEN?.trim()
+  } catch { return undefined }
+}
+
+export function resolveCoordinatorTelegramToken(): string {
+  const fromEnv = process.env.TELEGRAM_BOT_TOKEN?.trim()
+  if (fromEnv) return fromEnv
+  const files = [
+    join(channelStateDir('telegram'), '.env'),
+    join(PROJECT_ROOT, 'store', '.claude-channels', 'telegram', '.env'),
+    join(PROJECT_ROOT, 'store', '.channels', 'telegram', '.env'),
+    join(PROJECT_ROOT, '.env'),
+    join(STATE_DIR, '.env'),
+  ]
+  for (const file of files) {
+    const token = fileToken(file)
+    if (token) return token
+  }
+  throw new Error('TELEGRAM_BOT_TOKEN not found in coordinator or install state')
+}
+
+type MainTelegramAccess = {
+  dmPolicy?: string
+  allowFrom?: (string | number)[]
+  groups?: Record<string, { requireMention?: boolean; allowFrom?: (string | number)[] }>
+}
+
+function readMainTelegramAccess(): MainTelegramAccess | null {
+  try {
+    const data = JSON.parse(readFileSync(join(channelStateDir('telegram'), 'access.json'), 'utf8'))
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : {}
+  }
+}
+
+function acceptsMainTelegramEvent(ev: NonNullable<ReturnType<typeof mapUpdate>>, access: MainTelegramAccess | null): boolean {
+  if (ev.chat_id == null || ev.user_id == null) return false
+  if (ev.chat_id === ev.user_id) {
+    if (access) {
+      return access.dmPolicy !== 'disabled' && Array.isArray(access.allowFrom) &&
+        access.allowFrom.some(id => String(id) === String(ev.user_id))
     }
-  } catch { /* no .env -- fall through to error */ }
-  throw new Error(`TELEGRAM_BOT_TOKEN not found (checked env + ${envPath})`)
+    return ALLOWED_CHAT_ID === String(ev.chat_id)
+  }
+  const group = access?.groups?.[String(ev.chat_id)]
+  return group?.requireMention === false && (group.allowFrom == null ||
+    (Array.isArray(group.allowFrom) && (group.allowFrom.length === 0 ||
+      group.allowFrom.some(id => String(id) === String(ev.user_id)))))
 }
 
 // ---- single-instance lock ------------------------------------------------
@@ -494,6 +529,8 @@ export function buildHandoffContent(ev: {
   const ts = ev.tg_date ? new Date(ev.tg_date * 1000).toISOString() : ''
   const voiceMeta = ev.meta?.voice as { file_id?: string } | undefined
   const voiceFileId = voiceMeta?.file_id ?? ''
+  const image = ev.meta?.cached_image as CachedTelegramImage | undefined
+  const imagePath = image?.path?.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
   const thread = ev.meta?.message_thread_id
   const threadId = topics && Number.isSafeInteger(thread) && (thread as number) > 0 ? thread as number : null
   const attrs = [
@@ -507,8 +544,12 @@ export function buildHandoffContent(ev: {
     ev.kind !== 'message' ? `kind="${ev.kind}"` : '',
     voiceFileId ? `attachment_kind="voice"` : '',
     voiceFileId ? `attachment_file_id="${voiceFileId}"` : '',
+    imagePath ? `image_path="${imagePath}"` : '',
+    image?.id ? `image_id="${image.id}"` : '',
+    image?.albumId && /^[A-Za-z0-9_-]{1,64}$/.test(image.albumId) ? `image_album_id="${image.albumId}"` : '',
+    image && !imagePath ? 'image_status="unavailable"' : '',
   ].filter(Boolean).join(' ')
-  const body = neutralizeChannelTags(ev.content || '(empty message)')
+  const body = neutralizeChannelTags(ev.content || (image ? '(image attached)' : '(empty message)'))
   return `<channel ${attrs}>\n${body}\n</channel>`
 }
 
@@ -548,7 +589,10 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 // fails, the batch stops there: the failed update and everything after it are
 // NOT covered by the offset, so Telegram redelivers them on the next
 // getUpdates. Dedup on update_id makes that redelivery safe.
-export function processBatch(updates: { update_id: number }[]): { offset: number | null; stalled: boolean } {
+export function processBatch(
+  updates: { update_id: number }[],
+  opts: { access?: MainTelegramAccess | null; cachedImages?: ReadonlyMap<number, CachedTelegramImage> } = {},
+): { offset: number | null; stalled: boolean } {
   let durable: number | null = null
   for (const raw of updates) {
     const ev = mapUpdate(raw as Parameters<typeof mapUpdate>[0])
@@ -557,6 +601,12 @@ export function processBatch(updates: { update_id: number }[]): { offset: number
       durable = durable == null ? raw.update_id : Math.max(durable, raw.update_id)
       continue
     }
+    if (opts.access !== undefined && !acceptsMainTelegramEvent(ev, opts.access)) {
+      durable = durable == null ? raw.update_id : Math.max(durable, raw.update_id)
+      continue
+    }
+    const image = opts.cachedImages?.get(ev.update_id)
+    if (image && acceptsMainTelegramEvent(ev, opts.access ?? null)) ev.meta.cached_image = image
     if (isExpiredKbdTap(ev, kbdMaxAgeHours(), Math.floor(Date.now() / 1000))) {
       // dropped like an unhandled kind: the offset advances past it, nothing is stored or handed off
       durable = durable == null ? raw.update_id : Math.max(durable, raw.update_id)
@@ -663,23 +713,24 @@ async function runLoop(token: string): Promise<void> {
     // No-message-loss replay runs every tick, regardless of state.
     reconcilePending()
 
+    const nativeSupported = resolveConfiguredMainCliType(PROJECT_ROOT) === 'claude' && PROVIDER === 'telegram'
     if (state === 'idle') {
       // Watch the native channel. Debounce DOWN readings so a momentary blip
       // (process-tree race, restart) does not flip us into polling. A recent
       // 409 overrides a DOWN reading: it proved the native poller is up, so we
       // distrust the (flaky) liveness probe until the cooldown expires.
-      const down = probeNativeChannelDown(SESSION, PROVIDER) && !inNative409Cooldown(nativeConfirmedUpUntil, Date.now())
+      const down = (!nativeSupported || probeNativeChannelDown(SESSION, PROVIDER)) && !inNative409Cooldown(nativeConfirmedUpUntil, Date.now())
       downStreak = down ? downStreak + 1 : 0
       if (downStreak >= DOWN_DEBOUNCE) {
         try {
           // Seed poll_offset to the current high-water so we only deliver
           // messages that arrive DURING the outage; the detection-window
           // backlog (<= hw) is left for the native to deliver on recovery.
-          const hw = await probeHighWater(token)
+          const hw = nativeSupported ? await probeHighWater(token) : null
           if (hw != null) setOffset(SOURCE, hw)
           state = 'backfilling'
           transientAttempt = 0
-          logger.warn({ session: SESSION, seededHighWater: hw }, 'channel-coordinator: native channel DOWN, entering BACKFILLING')
+          logger.warn({ session: SESSION, seededHighWater: hw }, nativeSupported ? 'channel-coordinator: native channel DOWN, entering BACKFILLING' : 'channel-coordinator: starting primary Telegram polling')
         } catch (err) {
           if (err instanceof TelegramApiError && err.kind === 'fatal') { await fatalExit(err) }
           // A 409 on the seed means the native is in fact polling -> stay idle
@@ -700,7 +751,7 @@ async function runLoop(token: string): Promise<void> {
     // state === 'backfilling'
     // Yield the instant the native is back -- it owns inbound + the typing
     // indicator. Re-check before every poll.
-    if (!probeNativeChannelDown(SESSION, PROVIDER)) {
+    if (nativeSupported && !probeNativeChannelDown(SESSION, PROVIDER)) {
       logger.info('channel-coordinator: native channel back UP, yielding to native (-> idle)')
       state = 'idle'; downStreak = 0
       continue
@@ -739,13 +790,24 @@ async function runLoop(token: string): Promise<void> {
     // DISCARD this batch (do NOT hand off, do NOT advance the offset) and yield
     // -- the native will deliver these from its own offset. This closes the
     // recovery-overlap double-delivery window.
-    if (!probeNativeChannelDown(SESSION, PROVIDER)) {
+    if (nativeSupported && !probeNativeChannelDown(SESSION, PROVIDER)) {
       logger.info({ batch: updates.length }, 'channel-coordinator: native recovered mid-batch, discarding + yielding (native will deliver)')
       state = 'idle'; downStreak = 0
       continue
     }
 
-    const { offset, stalled } = processBatch(updates)
+    const access = readMainTelegramAccess()
+    const imageEvents = updates.flatMap(raw => {
+      const ev = mapUpdate(raw)
+      return ev?.meta.image && acceptsMainTelegramEvent(ev, access) ? [ev] : []
+    })
+    const cachedImages = imageEvents.length ? await cacheTelegramImages(imageEvents, token) : undefined
+    if (stopping || (cachedImages && nativeSupported && !probeNativeChannelDown(SESSION, PROVIDER))) continue
+    const currentAccess = cachedImages ? readMainTelegramAccess() : access
+    const { offset, stalled } = processBatch(updates, {
+      access: !nativeSupported || currentAccess ? currentAccess : undefined,
+      cachedImages,
+    })
     // Persist offset ONLY after the batch is durable + handed off.
     if (offset != null) setOffset(SOURCE, offset)
     if (stalled) {
@@ -775,7 +837,7 @@ function installSignalHandlers(): void {
 }
 
 async function main(): Promise<void> {
-  const token = readToken()
+  const token = resolveCoordinatorTelegramToken()
   acquireSingleInstanceLock()
   initIngestDb()
   installSignalHandlers()

@@ -138,6 +138,16 @@ const claudeBin = makeLazyBinResolver('claude')
 const codexBin = makeLazyBinResolver('codex')
 const agyBin = makeLazyBinResolver('agy')
 import { getCliTypeForModel, getCliProvider, stripCliModelPrefix, prepareWorkspaceForCli, resolveHeadroomLauncher, resolveCliBinary, type CliType } from '../cli-detector.js'
+import {
+  shouldUseHeadlessMode,
+  registerHeadlessAgent,
+  unregisterHeadlessAgent,
+  isHeadlessAgent,
+  isHeadlessSession,
+  getHeadlessRunningSince,
+  captureHeadlessPane,
+  enqueueHeadlessPrompt,
+} from './headless-runner.js'
 
 /** AGENT_DISALLOWED_TOOLS as a launch flag (leading space), or '' when none is set. */
 export function disallowedToolsFlag(): string {
@@ -2496,6 +2506,7 @@ function captureTmuxAsync(target: string | null | TmuxTarget, tmuxArgs: string[]
 // an SSH drop must never read as 'stopped', which would trigger a wrong
 // auto-restart or a duplicate start). See classifyRunState.
 export function agentRunState(name: string): AgentRunState {
+  if (isHeadlessAgent(name)) return 'running'
   const target = agentTmuxTarget(name)
   const host = target.host
   try {
@@ -2538,6 +2549,7 @@ export function isAgentRunning(name: string): boolean {
 // laptop over ssh; an ssh failure returns false (the loop retries next tick),
 // matching the local "session not found" semantics.
 export function sessionExistsOnHost(host: string | null, session: string): boolean {
+  if (!host && isHeadlessSession(session)) return true
   try {
     // `list-sessions` carries no -t/-s, so the args-based fallback cannot see
     // whose session this is -- and a per-user agent's session lives on ITS OWN
@@ -2555,6 +2567,7 @@ export function sessionExistsOnHost(host: string | null, session: string): boole
 }
 
 export function getAgentRunningSince(name: string, session: string = agentSessionName(name)): number | null {
+  if (isHeadlessSession(session)) return getHeadlessRunningSince(session)
   try {
     const target = agentTmuxTarget(name)
     // Never `display-message -t <session> '#{session_created}'` here. On tmux
@@ -3300,7 +3313,18 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     const cliType = isCustom ? 'claude' : getCliTypeForModel(model)
     const cleanModel = stripCliModelPrefix(model)
     const claudeModelArg = model.startsWith('claude:') ? (cleanModel || model) : model
-    prepareWorkspaceForCli(dir, cliType)
+    const startTarget = agentTmuxTarget(name)
+    // The dedicated Codex engine and remote launch dispatch above. Keep
+    // per-user launches on tmux so the shell still runs under the agent's uid.
+    const useHeadless = !isCustom && !startTarget.runAsUser &&
+      !bashSandboxFlag && shouldUseHeadlessMode(cliType, { host: startTarget.host })
+    const telegramStateDir = cliType !== 'claude' &&
+      ((hasChannel && agentProvider === 'telegram') || extraLaunch.providers.includes('telegram'))
+      ? channelStateDir('telegram', dir)
+      : undefined
+    prepareWorkspaceForCli(dir, cliType, telegramStateDir
+      ? { telegramReplyScript: join(PROJECT_ROOT, 'scripts', 'channel-reply-mcp.mjs') }
+      : undefined)
     const authMode = readAgentAuthMode(name)
     const isClaude = !isCustom && cliType === 'claude' && claudeModelArg.startsWith('claude-')
     // 2fb86ef2 backstop: the decision above already refused a custom-provider or
@@ -4105,10 +4129,16 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     const resolvedAgyBin = cliType === 'agy' ? (resolveCliBinary('agy') ?? agyBin()) : ''
     const codexPathPrefix = resolvedCodexBin ? `PATH=${shSingleQuote(dirname(resolvedCodexBin))}:"$PATH" ` : ''
     const agyPathPrefix = resolvedAgyBin ? `PATH=${shSingleQuote(dirname(resolvedAgyBin))}:"$PATH" ` : ''
+    const altTelegramEnv = telegramStateDir
+      ? `export MARVEEN_HEADLESS_TELEGRAM=1 TELEGRAM_STATE_DIR=${shSingleQuote(telegramStateDir)} && `
+      : 'export MARVEEN_HEADLESS_TELEGRAM=1 && unset TELEGRAM_STATE_DIR && '
+    const codexTelegramConfig = telegramStateDir
+      ? 'mcp_servers.marveen_telegram.env_vars=["MARVEEN_HEADLESS_TELEGRAM","TELEGRAM_STATE_DIR"]'
+      : 'mcp_servers.marveen_telegram.enabled=false'
     const altCliCmd = cliType === 'codex'
-      ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${codexPathPrefix}${resolveHeadroomLauncher('codex', shSingleQuote(resolvedCodexBin), { hasCustomBaseUrl: hasCustomCodexBaseUrl })} ${continueFlag ? 'resume --last ' : ''}${skipFlag ? '--dangerously-bypass-approvals-and-sandbox ' : '--sandbox workspace-write '}${cleanModel ? `-m ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
+      ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY TELEGRAM_BOT_TOKEN && ${altTelegramEnv} ${altProviderExports ? `${altProviderExports} && ` : ''}${codexPathPrefix}${resolveHeadroomLauncher('codex', shSingleQuote(resolvedCodexBin), { hasCustomBaseUrl: hasCustomCodexBaseUrl })} -c ${shSingleQuote(codexTelegramConfig)} ${continueFlag ? 'resume --last ' : ''}${skipFlag ? '--dangerously-bypass-approvals-and-sandbox ' : '--sandbox workspace-write '}${cleanModel ? `-m ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
       : cliType === 'agy'
-        ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${altProviderExports ? `${altProviderExports} && ` : ''}${agyPathPrefix}${resolveHeadroomLauncher('agy', shSingleQuote(resolvedAgyBin), { hasCustomBaseUrl: hasCustomAgyBaseUrl })} ${continueFlag}${skipFlag}${cleanModel ? `--model ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
+        ? `unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY TELEGRAM_BOT_TOKEN && ${altTelegramEnv} ${altProviderExports ? `${altProviderExports} && ` : ''}${agyPathPrefix}${resolveHeadroomLauncher('agy', shSingleQuote(resolvedAgyBin), { hasCustomBaseUrl: hasCustomAgyBaseUrl })} ${continueFlag}${skipFlag}${cleanModel ? `--model ${shSingleQuote(cleanModel)}` : ''}`.trimEnd()
         : ''
     const buildLaunchCmd = (launchCwd: string) => `${umaskPrefix}export PATH="${venvPathPrefix}/opt/homebrew/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH" && ${unsetTokens} && ${stateFence}${autoUpdaterEnv}${byoUnsetEnv}${promptSuggestionEnv}${mcpEnv}${channelSetup}${apiKeyEnv}${claudeConfigEnv}${helperTokenEnvPiece}${agentEgressEnv}${oauthTokenEnv}${providerEnv}${stateObserverEnv}${connectorsHuEnv}${codeModeEnv}cd "${launchCwd}" && ${claudeBin()} ${continueFlag}${skipFlag}--model ${shSingleQuote(model)}${disallowedToolsFlag()} ${channelFlag}${worksourceFlags}${bashSandboxFlag}`.trimEnd()
     const buildResolvedLaunchCmd = (launchCwd: string) => {
@@ -4129,7 +4159,38 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
     // silently started it as the router's user -- measured 2026-08-19: the start
     // reported ok, no session existed under the agent's user, and the first
     // capture-pane failed against the router's empty tmux server.
-    const startTarget = agentTmuxTarget(name)
+    if (useHeadless && (cliType === 'codex' || cliType === 'agy')) {
+      const headlessEnv: Record<string, string> = {
+        MARVEEN_AGENT_ID: name,
+      }
+      for (const k of altEnvKeys) {
+        const val = resolveAltEnvVal(k)
+        if (val) headlessEnv[k] = val
+      }
+      registerHeadlessAgent({
+        name,
+        session,
+        cliType,
+        model,
+        dir,
+        skipPermissions: Boolean(skipFlag),
+        env: headlessEnv,
+        telegramStateDir,
+        fresh: opts.fresh,
+      })
+      logger.info({ name, session, cliType, model }, 'Headless agent started (no tmux)')
+      logger.info({ name, model, source: resolveAgentModelDetailed(name).source }, 'Agent launch model resolved')
+      if (shouldBriefAfterStart(opts, { ok: true })) {
+        scheduleRecoveryBrief(name, session, {
+          isReady: (target) => isSessionReadyForPrompt(target),
+          send: (target, text) =>
+            sendPromptToSession(target, text, null, { lockMode: 'deliver', onBusyTimeout: 'abort' }),
+        })
+      }
+      requeueAbandonedAndNotify(name)
+      return { ok: true }
+    }
+
     runTmux(startTarget, ['new-session', '-d', '-s', session, buildResolvedLaunchCmd(dir)], { timeout: 10000 })
     // CODEMODEFLAG1119 (Q1): recorded only once the session started (runTmux throws otherwise), so a failed start
     // never records a mode no session runs in; a failed write only costs one more fresh start.
@@ -4318,6 +4379,11 @@ export async function startAgentProcess(name: string, opts: StartOpts = {}): Pro
 export async function stopAgentProcess(name: string): Promise<{ ok: boolean; error?: string }> {
   // A brief still waiting for the old incarnation's pane must not fire into a later one.
   cancelRecoveryBrief(name)
+  if (isHeadlessAgent(name)) {
+    unregisterHeadlessAgent(name)
+    clearLaunchSecrets(name)
+    return { ok: true }
+  }
   const session = agentSessionName(name)
   if (!isAgentRunning(name)) return { ok: false, error: 'Agent is not running' }
 
@@ -5357,6 +5423,22 @@ export async function sendPromptToSession(
   host: string | null = null,
   opts: { waitForIdle?: boolean; onBusyTimeout?: 'send' | 'abort'; idleTimeoutMs?: number; lockMode?: SendLockMode; onBusySend?: () => void; onEmitStart?: () => void } & { emitGuard?: SendEmitGuard } = {},
 ): Promise<'sent' | 'aborted-busy' | 'skipped-locked' | 'aborted-guard' | 'aborted-guard-typed'> {
+  if (!host && isHeadlessSession(session)) {
+    try {
+      if (opts.emitGuard?.(captureHeadlessPane(session))) return 'aborted-guard'
+    } catch (err) {
+      logger.warn({ err, session }, 'headless prompt guard failed')
+      return 'aborted-guard'
+    }
+    if (!isHeadlessSession(session)) return 'aborted-busy'
+    opts.onEmitStart?.()
+    void enqueueHeadlessPrompt(session, text).then((result) => {
+      if (!result.ok) logger.warn({ error: result.error, session }, 'headless prompt turn failed')
+    }).catch((err) => {
+      logger.warn({ err, session }, 'headless prompt turn failed')
+    })
+    return 'sent'
+  }
   const lockMode: SendLockMode = opts.lockMode ?? 'deliver'
   // PANEWRITERS805: the three modal dismissals are probe+act keystroke writers
   // that ran BEFORE the lane lock -- so they could press Escape/Enter into a
@@ -5761,6 +5843,9 @@ export async function waitForTypedEcho(
 }
 
 export function capturePane(session: string, host: string | null = null): string | null {
+  if (!host && isHeadlessSession(session)) {
+    return captureHeadlessPane(session)
+  }
   try {
     // Capture WITH colour, strip a trailing /rename session-title banner, then
     // remove all remaining ANSI. For a pane without a banner this is byte-for-byte
@@ -5776,6 +5861,9 @@ export function capturePane(session: string, host: string | null = null): string
 
 /** Same contract as capturePane, without blocking the event loop; the sync twin stays for synchronous callers (withTmuxBatch accepts only synchronous functions). */
 export async function capturePaneAsync(session: string, host: string | null = null): Promise<string | null> {
+  if (!host && isHeadlessSession(session)) {
+    return captureHeadlessPane(session)
+  }
   try {
     return stripAllAnsi(stripSessionTitleBanner(await captureTmuxAsync(host, ['capture-pane', '-t', exactTmuxTarget(session), '-e', '-p'])))
   } catch {
@@ -5995,6 +6083,7 @@ export async function isSessionReadyForPrompt(
   // warn line per poll. Every other caller keeps 'warn'.
   opts: { saturationLog?: 'warn' | 'debug'; onBlocked?: (reason: string) => void } = {},
 ): Promise<boolean> {
+  if (!host && isHeadlessSession(session)) return true
   const saturationLog = opts.saturationLog ?? 'warn'
   const checkCapture = async (): Promise<boolean> => {
     const pane = await capturePaneAsync(session, host)

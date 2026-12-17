@@ -33,6 +33,11 @@ const h = vi.hoisted(() => ({
   sessions: 'agent-dedupe-a\nagent-dedupe-b',
 }))
 
+vi.mock('../platform.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../platform.js')>()
+  return { ...actual, makeLazyBinResolver: (name: string) => name === 'tmux' ? () => '/fixture/tmux' : actual.makeLazyBinResolver(name) }
+})
+
 vi.mock('node:child_process', async (importOriginal) => {
   const { execFileFromSync } = await import('./helpers/exec-file-from-sync.js')
   const actual = await importOriginal<typeof import('node:child_process')>()
@@ -152,12 +157,10 @@ function containsForbiddenCall(root: ts.Node): boolean {
   })
 }
 
-// Both loops exactly as they were before the wrap (only re-indented); pinning
-// them byte-for-byte inside the callbacks proves no statement was added,
-// removed or reordered -- the wraps are the whole change.
-const ORIGINAL_TARGETS_LOOP = `
+// Pin the two target-building loops inside their synchronous read batches.
+const CHANNEL_TARGETS_LOOP = `
 for (const a of listAgentNames()) {
-if (isAgentRunning(a) && agentHasChannel(a)) {
+if (!isHeadlessAgent(a) && isAgentRunning(a) && agentHasChannel(a)) {
 targets.push({
 session: agentSessionName(a),
 isMarveen: false,
@@ -168,9 +171,9 @@ provider: resolveAgentProvider(a),
 }
 `.trim()
 
-const ORIGINAL_MENU_TARGETS_LOOP = `
+const MENU_TARGETS_LOOP = `
 for (const a of listAgentNames()) {
-if (agentHasChannel(a) || !readAgentWorksourceChannel(a) || readAgentRemoteHost(a) || !isAgentRunning(a)) continue
+if (isHeadlessAgent(a) || agentHasChannel(a) || !readAgentWorksourceChannel(a) || readAgentRemoteHost(a) || !isAgentRunning(a)) continue
 menuTargets.push({ session: agentSessionName(a), isMarveen: false, agentName: a, gateOnly: true })
 }
 `.trim()
@@ -183,7 +186,7 @@ describe('source pins: both target-building loops run inside withTmuxBatch', () 
     expect(callbacks).toHaveLength(2)
   })
 
-  it('the channel-target loop is wrapped, statements unchanged', () => {
+  it('the channel-target loop skips headless agents inside the batch', () => {
     const cb = callbacks.find((c) =>
       containsNode(c, (n) => ts.isCallExpression(n) && n.expression.getText(sf) === 'isAgentRunning'),
     )
@@ -192,10 +195,10 @@ describe('source pins: both target-building loops run inside withTmuxBatch', () 
     if (!ts.isBlock(body)) throw new Error('expected the wrapped callback body to be a block')
     const loops = body.statements.filter((st) => ts.isForOfStatement(st))
     expect(loops).toHaveLength(1)
-    expect(nodeText(loops[0])).toBe(ORIGINAL_TARGETS_LOOP)
+    expect(nodeText(loops[0])).toBe(CHANNEL_TARGETS_LOOP)
   })
 
-  it('the gate-only menu-target loop is wrapped, statements unchanged', () => {
+  it('the gate-only menu-target loop skips headless agents inside the batch', () => {
     const cb = callbacks.find((c) =>
       containsNode(c, (n) => ts.isCallExpression(n) && n.expression.getText(sf) === 'readAgentWorksourceChannel'),
     )
@@ -204,7 +207,7 @@ describe('source pins: both target-building loops run inside withTmuxBatch', () 
     if (!ts.isBlock(body)) throw new Error('expected the wrapped callback body to be a block')
     const loops = body.statements.filter((st) => ts.isForOfStatement(st))
     expect(loops).toHaveLength(1)
-    expect(nodeText(loops[0])).toBe(ORIGINAL_MENU_TARGETS_LOOP)
+    expect(nodeText(loops[0])).toBe(MENU_TARGETS_LOOP)
     expect(
       containsNode(cb!, (n) => ts.isCallExpression(n) && n.expression.getText(sf) === 'isAgentRunning'),
     ).toBe(true)

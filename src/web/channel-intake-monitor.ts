@@ -36,6 +36,7 @@ import { agentDir, listAgentNames } from './agent-config.js'
 import { channelStateDir } from '../channel-provider.js'
 import { withTmuxBatch, tmuxBatchListSessionsFailed, isAgentRunning } from './agent-process.js'
 import { readLastIngestionTimestamp, readLastIngestionTimestampAcross, mainTranscriptDirs } from './inbound-probe.js'
+import { getHeadlessAgentState } from './headless-runner.js'
 import { sendOwnerActionAlert } from './routine-alert.js'
 
 const MINUTE_MS = 60 * 1000
@@ -190,7 +191,7 @@ export function formatIntakeAlert(agentName: string, decision: IntakeDecision, p
   if (decision.verdict === 'token-invalid') {
     return `🔇 ${agentName}: a Telegram elutasította a bot tokent (${probe.lastErrorMessage ?? 'nincs indoklás'}). A csatorna nem tud fogadni. ${silence}.`
   }
-  return `🔇 ${agentName}: ${probe.pendingUpdates} bejövő üzenet áll a Telegram sorában, és senki nem veszi le. A plugin fut, de a poll-ciklusa halott. ${silence}.`
+  return `🔇 ${agentName}: ${probe.pendingUpdates} bejövő üzenet vár a Telegram sorában, és a sor nem csökken. ${silence}.`
 }
 
 // ---------------------------------------------------------------------------
@@ -318,8 +319,12 @@ async function checkAgentIntake(agentName: string, projectRoot: string): Promise
   }
   if (!decision.alert) return
 
+  const headless = getHeadlessAgentState(agentName)
   logger.warn(
-    { agent: agentName, verdict: decision.verdict, pending: probe.pendingUpdates, silentForMs },
+    {
+      agent: agentName, verdict: decision.verdict, pending: probe.pendingUpdates, silentForMs,
+      headless: Boolean(headless), headlessTelegramConfigured: Boolean(headless?.telegramStateDir),
+    },
     'channel-intake-monitor: channel intake is dead',
   )
   // Owner-action, not self-heal: this monitor only observes and alerts, it

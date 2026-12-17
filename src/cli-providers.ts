@@ -272,14 +272,22 @@ export function resolveHeadroomLauncher(
   rawCliBin: string,
   opts: { hasCustomBaseUrl?: boolean; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
 ): string {
+  const wrapper = resolveHeadroomWrap(cliType, opts)
+  return wrapper ? `${quoteShellPathIfNeeded(wrapper.bin)} wrap ${wrapper.target} --` : rawCliBin
+}
+
+export function resolveHeadroomWrap(
+  cliType: CliType,
+  opts: { hasCustomBaseUrl?: boolean; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
+): { bin: string; target: string } | null {
   const env = opts.env ?? process.env
   const headroomBin = resolveHeadroomBinary(opts)
-  if (!headroomBin) return rawCliBin
+  if (!headroomBin) return null
 
   // When a custom API base URL is injected (e.g. Ollama / OpenRouter / OPENAI_BASE_URL / GEMINI_API_BASE),
   // avoid overriding the configured endpoint with Headroom's local proxy unless explicitly forced.
   if (opts.hasCustomBaseUrl && env.MARVEEN_HEADROOM_WRAP_CUSTOM_URL !== '1') {
-    return rawCliBin
+    return null
   }
 
   const provider = providerRegistry.get(cliType)
@@ -297,8 +305,8 @@ export function resolveHeadroomLauncher(
     }
   }
 
-  if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) return rawCliBin
-  return `${quoteShellPathIfNeeded(headroomBin)} wrap ${target} --`
+  if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) return null
+  return { bin: headroomBin, target }
 }
 
 export function detectHeadroomInfo(opts: { env?: NodeJS.ProcessEnv; homeDir?: string } = {}): HeadroomToolInfo {

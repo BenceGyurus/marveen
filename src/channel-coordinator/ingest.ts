@@ -182,7 +182,7 @@ export function insertIncomingEvent(
 // HMACINBOUND1125: the row is signed in the same transaction (src/inbound-sig.ts); the router gives the owner's voice
 // only to a signed row. Without the key (the dashboard creates it at boot) or before the dashboard added the column,
 // the row is written unsigned: it is still delivered, as untrusted, so nothing is lost, and the warning says why.
-export function createHandoffMessage(content: string): number {
+export function createHandoffMessage(content: string, target = MAIN_AGENT_ID): number {
   const now = Math.floor(Date.now() / 1000)
   const handle = requireDb()
   const key = readInboundSigKey()
@@ -190,10 +190,10 @@ export function createHandoffMessage(content: string): number {
   const id = handle.transaction(() => {
     const info = handle.prepare(
       'INSERT INTO agent_messages (from_agent, to_agent, content, status, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run(COORDINATOR_AGENT_ID, MAIN_AGENT_ID, content, 'pending', now)
+    ).run(COORDINATOR_AGENT_ID, target, content, 'pending', now)
     const newId = Number(info.lastInsertRowid)
     if (key) {
-      const sig = signRow({ id: newId, from_agent: COORDINATOR_AGENT_ID, to_agent: MAIN_AGENT_ID, content, created_at: now }, key)
+      const sig = signRow({ id: newId, from_agent: COORDINATOR_AGENT_ID, to_agent: target, content, created_at: now }, key)
       try {
         handle.prepare('UPDATE agent_messages SET inbound_sig = ? WHERE id = ?').run(sig, newId)
       } catch (err) {
@@ -206,6 +206,21 @@ export function createHandoffMessage(content: string): number {
     logger.warn({ id, why: unsignedWhy }, 'channel-coordinator: handoff row written UNSIGNED, it reaches the main agent as untrusted (HMACINBOUND1125)')
   }
   return id
+}
+
+export function commitIncomingBatch(
+  source: string,
+  offset: number,
+  target: string,
+  events: { event: Parameters<typeof insertIncomingEvent>[1]; content: string }[],
+): void {
+  requireDb().transaction(() => {
+    for (const { event, content } of events) {
+      const { eventId } = insertIncomingEvent(source, event)
+      if (eventId != null) markEventDelivered(eventId, createHandoffMessage(content, target))
+    }
+    setOffset(source, offset)
+  })()
 }
 
 export function markEventDelivered(eventId: number, agentMessageId: number): void {

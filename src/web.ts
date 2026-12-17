@@ -1,3 +1,4 @@
+import { pruneTelegramImages } from '../scripts/telegram-image-cache.mjs'
 import http from 'node:http'
 import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -54,6 +55,7 @@ import { startChannelHealthMonitor } from './web/channel-health-monitor.js'
 import { startChannelIntakeMonitor } from './web/channel-intake-monitor.js'
 import { startQuotaNotice } from './web/quota-notice.js'
 import { startTelegramInboundReplay } from './web/telegram-inbound-replay.js'
+import { startHeadlessTelegramPolling } from './web/headless-telegram.js'
 import { startChannelDropGuard } from './web/channel-drop-guard.js'
 import { startTeamsCredentialMonitor } from './web/teams-credential-monitor.js'
 import { startStuckInputWatcher } from './web/stuck-input-watcher.js'
@@ -622,7 +624,7 @@ export function startWebServer(port = 3420): http.Server {
   // a warm-up, not a hard dependency. Skipped on the SDK rollback backend.
   if (!servicesOff && (process.env.MARVEEN_AGENT_BACKEND || 'worker').toLowerCase() !== 'sdk') {
     import('./web/agent-worker.js')
-      .then(m => { m.startWorkerSession(); logger.info('Interactive agent worker pre-started') })
+      .then(m => m.startWorkerSession())
       .catch(err => logger.warn({ err }, 'Failed to pre-start agent worker (will lazy-start on first use)'))
   }
 
@@ -680,6 +682,10 @@ export function startWebServer(port = 3420): http.Server {
   // A message that reaches a sub-agent's Telegram plugin before Claude Code has registered its channel handler (the
   // first seconds after every restart) is dropped silently; this re-delivers it from the plugin's own inbound log.
   const stopTelegramInboundReplay = servicesOff ? undefined : startTelegramInboundReplay()
+  const stopHeadlessTelegramPolling = servicesOff ? undefined : startHeadlessTelegramPolling()
+  const telegramImageCleanup = servicesOff ? undefined : setInterval(() => {
+    void pruneTelegramImages(PROJECT_ROOT).catch(() => logger.warn('Telegram image cleanup failed'))
+  }, 60 * 60 * 1000).unref()
   if (!servicesOff) logger.info('Telegram inbound replay started (60s poll, 90s offset)')
   // CHANALLOWGUARD1209: a managed-settings allowlist without the main channel's plugin makes Claude Code drop every
   // inbound message while the bot keeps polling and answering; this says so (alert only).
@@ -1056,6 +1062,8 @@ setInterval(() => { try { sweepExpiredDesktopLock() } catch { /* never kill the 
     clearInterval(channelHealthInterval)
     if (channelIntakeInterval) clearInterval(channelIntakeInterval)
     if (stopTelegramInboundReplay) stopTelegramInboundReplay()
+    stopHeadlessTelegramPolling?.()
+    if (telegramImageCleanup) clearInterval(telegramImageCleanup)
     if (stopChannelDropGuard) stopChannelDropGuard()
     if (teamsCredentialInterval) clearInterval(teamsCredentialInterval)
     if (costsSyncInterval) clearInterval(costsSyncInterval)

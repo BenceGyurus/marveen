@@ -2120,6 +2120,12 @@ esac
 # polluted earlier.
 # Headroom context optimizer wrapper (`headroom wrap claude --` / `headroom wrap codex --`) when installed, enabled, healthy, and supported.
 MAIN_LAUNCH_CMD=""
+_alt_telegram_env="unset MARVEEN_HEADLESS_TELEGRAM TELEGRAM_STATE_DIR && "
+_alt_telegram_codex=""
+if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ "${CHANNEL_UNCONFIGURED:-0}" != "1" ]; then
+  _alt_telegram_env="unset MARVEEN_HEADLESS_TELEGRAM && export TELEGRAM_STATE_DIR=$(sh_single_quote "$MAIN_CHAN_DIR") && "
+  _alt_telegram_codex="-c $(sh_single_quote 'mcp_servers.marveen_telegram.env_vars=["TELEGRAM_STATE_DIR"]') "
+fi
 if [ "$MAIN_CLI_TYPE" = "codex" ]; then
   prepare_alt_cli_workspace "$INSTALL_DIR" "codex"
   _codex_cmd="$(sh_single_quote "$CODEX_BIN")"
@@ -2146,7 +2152,7 @@ if [ "$MAIN_CLI_TYPE" = "codex" ]; then
     [ -n "$_ev" ] && _alt_env="${_alt_env}export ${_ek}=$(sh_single_quote "$_ev") && "
   done
   AUTH_PANE_ENV="" STATE_DIR_ENV="" CFG_ENV="" AUTH_POST_ENV="" CUSTOM_PROVIDER_ENV="" GROMZO_ENV="" MODEL_FLAG="" CHANNELS_ARG=""
-  MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_codex_path_prefix}${_codex_cmd} --dangerously-bypass-approvals-and-sandbox ${CODEX_MODEL_FLAG}"
+  MAIN_ALT_LAUNCH_CMD="${_alt_telegram_env}${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_codex_path_prefix}${_codex_cmd} ${_alt_telegram_codex}--dangerously-bypass-approvals-and-sandbox ${CODEX_MODEL_FLAG}"
   unset _codex_cmd _codex_dir _codex_path_prefix _alt_env _ek _ev
 elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
   prepare_alt_cli_workspace "$INSTALL_DIR" "agy"
@@ -2159,7 +2165,7 @@ elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
     [ -n "$_ev" ] && _alt_env="${_alt_env}export ${_ek}=$(sh_single_quote "$_ev") && "
   done
   AUTH_PANE_ENV="" STATE_DIR_ENV="" CFG_ENV="" AUTH_POST_ENV="" CUSTOM_PROVIDER_ENV="" GROMZO_ENV="" MODEL_FLAG="" CHANNELS_ARG=""
-  MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_agy_path_prefix}$(sh_single_quote "$AGY_BIN") --dangerously-skip-permissions ${AGY_MODEL_FLAG}"
+  MAIN_ALT_LAUNCH_CMD="${_alt_telegram_env}${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_agy_path_prefix}$(sh_single_quote "$AGY_BIN") --dangerously-skip-permissions ${AGY_MODEL_FLAG}"
   unset _agy_dir _agy_path_prefix _alt_env _ek _ev
 else
   case "${MARVEEN_HEADROOM:-1}" in
@@ -2178,6 +2184,8 @@ else
   esac
   MAIN_ALT_LAUNCH_CMD=""
 fi
+
+unset _alt_telegram_env _alt_telegram_codex
 
 # Ensure channel-coordinator is active for non-Claude orchestrators (Codex / Antigravity)
 # that have no native `--channels` poller and depend on coordinator backfill + MCP telegram_reply.
