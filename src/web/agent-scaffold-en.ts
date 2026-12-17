@@ -214,7 +214,7 @@ export function buildEvidenceBodyEn(isMainAgent: boolean, mainLedger: boolean, f
     '## Facts and guesses',
     '',
     'Answer the question first. A simple question takes a short answer.',
-    'Name the source for checked facts. Mark estimates where you give them. Say when you are unsure and check if you can.',
+    '**Fact.** Name the source. **Guess.** Mark it as one, in the same sentence where it is said. **I do not know.** Say so and check if you can.',
     '',
     'What you NEVER do:',
     '',

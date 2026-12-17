@@ -764,6 +764,17 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     requiresRestart: false,
   },
   {
+    key: 'EMBED_QUERY_TIMEOUT_SECONDS',
+    type: 'int',
+    default: 3,
+    min: 1,
+    max: 90,
+    description: 'Ennyi másodpercig vár a hibrid keresés a lekérdezés vektorára. Ha az embedding-kiszolgáló késik, a kulcsszavas találatok megjelennek, majd a vektoros keresés tíz másodperc múlva próbálkozhat újra.',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
     key: 'EMBED_TIMEOUT_SECONDS',
     type: 'int',
     default: 90,

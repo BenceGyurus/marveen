@@ -95,12 +95,12 @@ ACKNOWLEDGMENTS = frozenset({
     "ok", "okay", "oké", "rendben", "köszi", "köszönöm", "köszi szépen",
     "köszönöm szépen", "thanks", "thank you", "got it", "👍",
 })
-CHANNEL_MESSAGE = re.compile(r"<channel\s[^>]*>(.*?)</channel>", re.DOTALL)
+CHANNEL_MESSAGE = r"<channel\s[^>]*>(.*?)</channel>"
 
 
 def is_acknowledgment(prompt):
     text = prompt.strip()
-    channel = CHANNEL_MESSAGE.fullmatch(text)
+    channel = re.fullmatch(CHANNEL_MESSAGE, text, re.DOTALL)
     if channel:
         text = channel.group(1).strip()
     return " ".join(text.rstrip(".!").casefold().split()) in ACKNOWLEDGMENTS

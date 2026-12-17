@@ -473,6 +473,28 @@ export async function tryHandleMemories(ctx: RouteContext): Promise<boolean> {
     return true
   }
 
+  if (path === '/api/memories/graph' && method === 'GET') {
+    const agent = url.searchParams.get('agent') || ''
+    const active = agent ? getAgentMemories(agent, 120) : getMemoriesForChat(120)
+    const activeIds = new Set(active.map(memory => memory.id))
+    const linkedIds = new Set<number>()
+    const nodes = active.map(memory => {
+      const chain_refs = parseSupersedeRefs(memory.id, memory.content)
+      const replaced = String(memory.supersedes || '').split(',').map(Number)
+      for (const id of [...replaced, ...chain_refs.map(ref => ref.id)]) {
+        if (Number.isSafeInteger(id) && id > 0 && !activeIds.has(id) && linkedIds.size < 80) linkedIds.add(id)
+      }
+      return { ...memory, embedding: undefined, chain_refs }
+    })
+    const placeholders = [...linkedIds].map(() => '?').join(',')
+    const linked = linkedIds.size > 0
+      ? getDb().prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id IN (${placeholders})${agent ? " AND (agent_id = ? OR category = 'shared')" : ''}`)
+        .all(...linkedIds, ...(agent ? [agent] : [])) as Memory[]
+      : []
+    jsonMaybeGzip(req, res, [...nodes, ...linked.map(memory => ({ ...memory, embedding: undefined }))])
+    return true
+  }
+
   if (path === '/api/memories' && method === 'GET') {
     const q = url.searchParams.get('q')?.trim() || ''
     const agentIdAlias = url.searchParams.get('agent_id')

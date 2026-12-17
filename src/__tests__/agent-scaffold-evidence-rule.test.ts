@@ -50,8 +50,7 @@ describe('evidence-rule scaffold block', () => {
   it('resolves the main agent CLAUDE.md at PROJECT_ROOT, sub-agents under agentDir', () => {
     const fn = SCAFFOLD.slice(SCAFFOLD.indexOf('export function ensureEvidenceSection('))
     expect(fn.slice(0, 800)).toContain('name === MAIN_AGENT_ID')
-    expect(fn.slice(0, 800)).toContain("join(PROJECT_ROOT, 'CLAUDE.md')")
-    expect(fn.slice(0, 800)).toContain("join(agentDir(name), 'CLAUDE.md')")
+    expect(fn.slice(0, 800)).toContain('resolveScaffoldInstructionPath(name, true)')
   })
 
   it('returns without writing when the computed block is unchanged', () => {

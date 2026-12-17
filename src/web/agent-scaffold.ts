@@ -4645,7 +4645,7 @@ export function buildEvidenceBody(isMainAgent = false, mainLedger = mainAgentRec
     '## Tények és találgatás',
     '',
     'Kezdd azzal, amire a másik kíváncsi. Egy egyszerű kérdésre elég egy rövid válasz.',
-    'Az ellenőrzött tényhez adj forrást. A becslést ott jelezd, ahol elhangzik. Ha nem tudod, mondd ki, és ha lehet, nézz utána.',
+    '**Tény.** Adj rövid forrást. **Tipp.** Jelöld annak, ugyanabban a mondatban, ahol elhangzik. **Nem tudom.** Mondd ki, és ha lehet, nézz utána.',
     '',
     'Amit SOSEM csinálsz:',
     '',

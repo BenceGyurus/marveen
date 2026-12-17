@@ -3,6 +3,7 @@
   "agent": "{{MAIN_AGENT_ID}}",
   "enabled": true,
   "type": "heartbeat",
+  "preCheck": "{{PROJECT_ROOT}}/scripts/prechecks/kanban-audit-precheck.sh",
   "skipIfBusy": false,
   "createdAt": 0
 }

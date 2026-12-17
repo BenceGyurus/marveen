@@ -36,6 +36,15 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('embedding_model column', () => {
+  it('keeps matching keywords available during an embedding outage', async () => {
+    const id = seed('archive-keyword', IDENTITY)
+    const fetch = vi.fn(async () => { throw new Error('embedding backend unavailable') })
+    vi.stubGlobal('fetch', fetch)
+    expect((await hybridSearch(AGENT, 'archive-keyword')).map(hit => hit.id)).toContain(id)
+    expect((await hybridSearch(AGENT, 'archive-keyword')).map(hit => hit.id)).toContain(id)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('exists after migration', () => {
     const cols = getDb().prepare('PRAGMA table_info(memories)').all() as { name: string }[]
     expect(cols.map(c => c.name)).toContain('embedding_model')

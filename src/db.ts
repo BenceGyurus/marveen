@@ -272,6 +272,7 @@ function ensureMemoryFts(): void {
 
 export function initDatabase(dbPathOverride?: string): void {
   clearMemoryCache() // IDs and cached listings belong to the previous database.
+  nextQueryEmbeddingAttempt = 0
   const useOverride = dbPathOverride !== undefined
   const isMemory = dbPathOverride === ':memory:'
   if (!useOverride) mkdirSync(STORE_DIR, { recursive: true })
@@ -7321,6 +7322,7 @@ export function clearPendingTaskRetryOwnerAlert(taskName: string, agentName: str
 // the same outage stay at debug so a machine without Ollama does not fill
 // the log; a success re-arms the warning for the next outage.
 let embeddingBackendWarned = false
+let nextQueryEmbeddingAttempt = 0
 // The structured fields of the latest embedding failure, for the backfill warning (null after a success).
 let lastEmbedFailure: EmbedFailureFields | null = null
 
@@ -7389,6 +7391,11 @@ export function embedMaxChars(): number {
 export function embedTimeoutMs(): number {
   const s = positiveIntSetting('EMBED_TIMEOUT_SECONDS')
   return s !== undefined ? s * 1000 : TOOL_TIMEOUTS['ollama-embedding']
+}
+
+function queryEmbedTimeoutMs(): number {
+  const override = positiveIntSetting('EMBED_QUERY_TIMEOUT_SECONDS')
+  return Math.min(embedTimeoutMs(), (override ?? 3) * 1000)
 }
 
 // The embedding key must never reach a log line, so an embedding failure is logged as STRUCTURED fields only: the
@@ -7464,7 +7471,7 @@ export async function generateEmbedding(text: string, kind: 'query' | 'document'
         prompt: embedPrefix(kind) + text.slice(0, embedMaxChars()),
         ...(keepAlive !== undefined ? { keep_alive: keepAlive } : {}),
       }),
-      signal: AbortSignal.timeout(embedTimeoutMs()),
+      signal: AbortSignal.timeout(kind === 'query' ? queryEmbedTimeoutMs() : embedTimeoutMs()),
     })
     // An explicit HTTP error (401 from a wrong or missing EMBED_API_KEY, 404 for a missing model) must
     // surface through the same warn-once path as an unreachable backend; before, its JSON body had no
@@ -7794,7 +7801,11 @@ export async function hybridSearch(
   // score is NOT the one it had before the floor existed: the vector rank below
   // is computed on the already filtered list, so a kept row moves up past the
   // dropped ones and its RRF term grows accordingly.
-  const queryEmbedding = await generateEmbedding(query, 'query')
+  let queryEmbedding: number[] | null = null
+  if (Date.now() >= nextQueryEmbeddingAttempt) {
+    queryEmbedding = await generateEmbedding(query, 'query')
+    nextQueryEmbeddingAttempt = queryEmbedding ? 0 : Date.now() + 10_000
+  }
   const vec = queryEmbedding
     ? vectorSearch(agentId, queryEmbedding, limit * 2, category, range)
     : { hits: [] as VectorHit[], floor: 0 }

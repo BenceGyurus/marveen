@@ -11632,10 +11632,8 @@ async function loadMemoryGraph() {
   const agent = document.getElementById('memAgentFilter').value
   const params = new URLSearchParams()
   if (agent) params.set('agent', agent)
-  params.set('limit', '200')
-
   try {
-    const res = await fetch(`/api/memories?${params}`)
+    const res = await fetch(`/api/memories/graph?${params}`)
     const memories = await res.json()
 
     const emptyEl = document.getElementById('graphEmpty')
@@ -11682,7 +11680,8 @@ function buildGraph(memories) {
   // Create nodes from memories
   for (const mem of memories) {
     const keywords = (mem.keywords || '').split(',').map(k => k.trim()).filter(Boolean)
-    const label = mem.content.slice(0, 25).replace(/\n/g, ' ') + (mem.content.length > 25 ? '...' : '')
+    const title = mem.content.slice(0, 25).replace(/\n/g, ' ') + (mem.content.length > 25 ? '...' : '')
+    const label = mem.retracted_at ? t('memories.graph_retracted', { title }) : title
     graphNodes.push({
       id: mem.id,
       x: w / 2 + (Math.random() - 0.5) * w * 0.6,
@@ -11703,11 +11702,7 @@ function buildGraph(memories) {
   const indexById = new Map(graphNodes.map((node, index) => [node.id, index]))
   const linked = new Set()
   for (const [source, node] of graphNodes.entries()) {
-    let replaces = node.mem.supersedes
-    if (typeof replaces === 'string') {
-      try { replaces = JSON.parse(replaces) } catch { replaces = [] }
-    }
-    const explicit = new Set(Array.isArray(replaces) ? replaces : [])
+    const explicit = new Set(String(node.mem.supersedes || '').split(',').map(Number).filter(id => id > 0))
     for (const ref of node.mem.chain_refs ?? []) explicit.add(ref.id)
     for (const id of explicit) {
       const target = indexById.get(id)
@@ -17280,6 +17275,7 @@ async function loadChatThread(agentName) {
   `
 
   document.getElementById('chatBackBtn')?.addEventListener('click', () => {
+    stopChatLiveUpdates()
     panel.closest('.chat-layout')?.classList.remove('thread-open')
     document.querySelector('.chat-agent-item.selected')?.focus()
   })
@@ -17290,7 +17286,8 @@ async function loadChatThread(agentName) {
 
   // Initial load
   await fetchChatPage(agentName, null, CHAT_PAGE_SIZE, 'replace')
-  if (chatThreadState.agent !== agentName || document.getElementById('messagesPage')?.hidden) return
+  if (chatThreadState.agent !== agentName || document.getElementById('messagesPage')?.hidden
+    || !panel.closest('.chat-layout')?.classList.contains('thread-open')) return
   startChatLiveUpdates(agentName)
   // Mark thread as read (localStorage last-seen)
   const threadData = (await fetch('/api/messages/threads').then(r => r.ok ? r.json() : []).catch(() => []))

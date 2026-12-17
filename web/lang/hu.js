@@ -1068,6 +1068,7 @@ window._i18n.hu = {
   'memories.tab.log':            '📋 Napló',
   'memories.empty':              'Nincs emlék ebben a kategóriában',
   'memories.graph_empty':        'Nincs elég emlék a gráf megjelenítéshez',
+  'memories.graph_retracted':    'Visszavonva: {title}',
   'memories.log_empty':          'Nincs naplóbejegyzés ezen a napon',
   'memories.modal.title_new':    'Új emlék',
   'memories.modal.title_edit':   'Emlék szerkesztése',

@@ -302,7 +302,8 @@ console.log('agy-ok:' + args.join('|'));
         timeoutMs: 10_000,
       })
       expect(w1.ok).toBe(true)
-      expect(w1.text).toContain('agy-ok:--dangerously-skip-permissions|--model|gemini-3-pro|-p|summarize')
+      expect(w1.text).toContain('agy-ok:--model|gemini-3-pro|-p|summarize')
+      expect(w1.text).not.toContain('--dangerously-skip-permissions')
     } finally {
       process.env.PATH = origPath
       rmSync(binDir, { recursive: true, force: true })

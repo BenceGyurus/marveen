@@ -804,7 +804,7 @@ export async function tryHandleMessages(ctx: RouteContext): Promise<boolean> {
     const beforeRaw = url.searchParams.get('before')
     const before = beforeRaw !== null ? parseInt(beforeRaw, 10) : undefined
 
-    if (req.headers.accept?.split(',').some(value => value.trim() === 'text/event-stream')) {
+    if (req.headers?.accept?.split(',').some(value => value.trim() === 'text/event-stream')) {
       if (!agent || status || beforeRaw !== null) {
         json(res, { error: 'A conversation stream requires only the agent and optional limit' }, 400)
       } else {

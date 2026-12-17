@@ -635,6 +635,7 @@ window._i18n.en = {
   'memories.tab.log':            '📋 Log',
   'memories.empty':              'No memories in this category',
   'memories.graph_empty':        'Not enough memories to display graph',
+  'memories.graph_retracted':    'Retracted: {title}',
   'memories.log_empty':          'No log entries on this day',
   'memories.modal.title_new':    'New memory',
   'memories.modal.title_edit':   'Edit memory',
