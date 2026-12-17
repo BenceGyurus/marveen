@@ -2099,6 +2099,10 @@ window._i18n.hu = {
   // --- Token Usage ---
   'tokenUsage.page_title':       'Token Monitor',
   'tokenUsage.page_subtitle':    'Ügynök token-fogyasztás nyomon követése',
+  'tokenUsage.context_title':     'Munkamenet kontextusa',
+  'tokenUsage.context_tokens':    'Legutóbb mért kontextus',
+  'tokenUsage.context_estimate':  'Kb. {tokens} token',
+  'tokenUsage.context_mcp':       'MCP-szerverek a projekt konfigurációjában',
   'tokenUsage.no_data':          'Nincs adat',
   'tokenUsage.collect_hint':     'Kattints a "Gyűjtés" gombra',
   'tokenUsage.calls_sub':        '{calls} hívás, out: {out}',

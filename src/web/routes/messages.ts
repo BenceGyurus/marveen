@@ -34,6 +34,7 @@ import { findSensitiveShape, truncateUtf8, type SensitiveShape } from '../federa
 import { decidePriority, parsePriorityField, decidePairBudget, pairBudgetLimit, pairBudgetWindowHours } from '../message-priority.js'
 import { rankedSenders } from '../../delivery-order.js'
 import { validateAffectsCurrentWork } from '../unblocks-interrupt.js'
+import { streamConversation } from '../message-stream.js'
 import type { RouteContext } from './types.js'
 
 // A VOICE_CHANNEL_ID that is not a usable agent id was replaced by the default in
@@ -802,6 +803,18 @@ export async function tryHandleMessages(ctx: RouteContext): Promise<boolean> {
     const limit = Math.min(parseInt(url.searchParams.get('limit') || '50', 10), 200)
     const beforeRaw = url.searchParams.get('before')
     const before = beforeRaw !== null ? parseInt(beforeRaw, 10) : undefined
+
+    if (req.headers.accept?.split(',').some(value => value.trim() === 'text/event-stream')) {
+      if (!agent || status || beforeRaw !== null) {
+        json(res, { error: 'A conversation stream requires only the agent and optional limit' }, 400)
+      } else {
+        const pageSize = Number.isFinite(limit) ? Math.min(20, Math.max(1, limit)) : 10
+        streamConversation(res, () => getAgentConversation(agent, pageSize), (err) => {
+          logger.warn({ err, agent }, 'Conversation stream closed after a read error')
+        })
+      }
+      return true
+    }
 
     let messages: AgentMessage[]
     if (status === 'pending' && agent) {

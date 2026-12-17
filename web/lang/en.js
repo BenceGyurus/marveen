@@ -1523,6 +1523,10 @@ window._i18n.en = {
   // --- Token Usage ---
   'tokenUsage.page_title':       'Token Monitor',
   'tokenUsage.page_subtitle':    'Track agent token consumption',
+  'tokenUsage.context_title':     'Session context',
+  'tokenUsage.context_tokens':    'Last recorded context',
+  'tokenUsage.context_estimate':  'About {tokens} tokens',
+  'tokenUsage.context_mcp':       'MCP servers in the project configuration',
   'tokenUsage.no_data':          'No data',
   'tokenUsage.collect_hint':     'Click the "Collect" button',
   'tokenUsage.calls_sub':        '{calls} calls, out: {out}',

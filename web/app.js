@@ -811,6 +811,7 @@ function switchPage(pageId) {
   if (pageId !== 'agents' && pageId !== 'overview') stopAgentsBusyPoll()
   // Kanban auto-refresh: start on enter, stop on leave.
   if (pageId !== 'kanban') stopKanbanRefresh()
+  if (pageId !== 'messages') stopChatLiveUpdates()
   if (pageId === 'overview') { loadOverview(); startAgentsBusyPoll() }
   if (pageId === 'projects') loadProjects()
   if (pageId === 'kanban') { if (typeof _initGanttViewSwitcher === 'function') _initGanttViewSwitcher(); loadKanban(); startKanbanRefresh() }
@@ -11657,9 +11658,30 @@ function buildGraph(memories) {
     })
   }
 
-  // Create edges based on shared keywords
+  const indexById = new Map(graphNodes.map((node, index) => [node.id, index]))
+  const linked = new Set()
+  for (const [source, node] of graphNodes.entries()) {
+    let replaces = node.mem.supersedes
+    if (typeof replaces === 'string') {
+      try { replaces = JSON.parse(replaces) } catch { replaces = [] }
+    }
+    const explicit = new Set(Array.isArray(replaces) ? replaces : [])
+    for (const ref of node.mem.chain_refs ?? []) explicit.add(ref.id)
+    for (const id of explicit) {
+      const target = indexById.get(id)
+      if (target === undefined || target === source) continue
+      const key = `${Math.min(source, target)}:${Math.max(source, target)}`
+      if (linked.has(key)) continue
+      linked.add(key)
+      graphEdges.push({ source, target, strength: 2, reference: true })
+      node.connectionCount += 2
+      graphNodes[target].connectionCount += 2
+    }
+  }
+
   for (let i = 0; i < graphNodes.length; i++) {
     for (let j = i + 1; j < graphNodes.length; j++) {
+      if (linked.has(`${i}:${j}`)) continue
       const a = graphNodes[i]
       const b = graphNodes[j]
       const shared = a.keywords.filter(k => b.keywords.includes(k))
@@ -11667,12 +11689,6 @@ function buildGraph(memories) {
         graphEdges.push({ source: i, target: j, strength: shared.length })
         a.connectionCount += shared.length
         b.connectionCount += shared.length
-      }
-      // Also connect same-agent same-tier with low probability
-      if (a.agent === b.agent && a.tier === b.tier && Math.random() < 0.3) {
-        graphEdges.push({ source: i, target: j, strength: 0.5 })
-        a.connectionCount += 0.5
-        b.connectionCount += 0.5
       }
     }
   }
@@ -11901,7 +11917,7 @@ function renderGraph() {
     const pulse = 0.85 + 0.15 * Math.sin(time * 1.5 + edge.source * 0.3 + edge.target * 0.7)
 
     ctx.lineWidth = isActiveEdge ? baseWidth * 1.8 : baseWidth * pulse
-    ctx.strokeStyle = isActiveEdge ? GRAPH_TIER_COLORS[a === activeNode ? a.tier : b.tier] || borderColor : borderColor
+    ctx.strokeStyle = edge.reference ? textMuted : isActiveEdge ? GRAPH_TIER_COLORS[a === activeNode ? a.tier : b.tier] || borderColor : borderColor
     ctx.globalAlpha = searchFaded ? 0.05 : (isActiveEdge ? 0.7 : (0.15 + Math.min(edge.strength * 0.1, 0.3)) * pulse)
 
     // Bezier curve: midpoint offset perpendicular to the line
@@ -17018,6 +17034,9 @@ async function ensureMarveenLoaded() {
 async function loadMessagesPage() {
   await ensureMarveenLoaded()
   await loadChatAgentList()
+  if (chatThreadState.agent && !chatThreadState.loading && !chatThreadState.liveStream && !chatThreadState.liveTimer) {
+    startChatLiveUpdates(chatThreadState.agent)
+  }
 }
 
 const CHAT_SYSTEM_AGENTS = new Set(['heartbeat','telegram-coordinator','channel-coordinator'])
@@ -17169,7 +17188,10 @@ async function loadChatAgentList() {
 }
 
 // Pagination state for the open thread
-const chatThreadState = { agent: null, minLoadedId: null, hasMore: true, loading: false, liveSig: null, liveTimer: null, loadedCount: 0 }
+const chatThreadState = {
+  agent: null, minLoadedId: null, hasMore: true, loading: false, liveSig: null,
+  liveTimer: null, liveStream: null, liveRows: new Map(), loadedCount: 0,
+}
 const CHAT_PAGE_SIZE = 10
 const CHAT_LOAD_MORE = 20
 
@@ -17177,11 +17199,13 @@ async function loadChatThread(agentName) {
   const panel = document.getElementById('chatThreadPanel')
   if (!panel) return
 
+  stopChatLiveUpdates()
   chatThreadState.agent = agentName
   chatThreadState.minLoadedId = null
   chatThreadState.hasMore = true
   chatThreadState.loading = false
   chatThreadState.loadedCount = 0
+  chatThreadState.liveRows.clear()
 
   const owner = chatOwnerName()
   const threadDisplayName = owner && agentName === owner ? owner + ' (te)' : chatDisplayName(agentName)
@@ -17210,7 +17234,8 @@ async function loadChatThread(agentName) {
 
   // Initial load
   await fetchChatPage(agentName, null, CHAT_PAGE_SIZE, 'replace')
-  startChatLivePoll()
+  if (chatThreadState.agent !== agentName || document.getElementById('messagesPage')?.hidden) return
+  startChatLiveUpdates(agentName)
   // Mark thread as read (localStorage last-seen)
   const threadData = (await fetch('/api/messages/threads').then(r => r.ok ? r.json() : []).catch(() => []))
     .find(t => t.agent === agentName)
@@ -17333,6 +17358,81 @@ function chatSortAsc(msgs) {
   return [...msgs].sort((a, b) => (a.created_at || 0) - (b.created_at || 0) || a.id - b.id)
 }
 
+function stopChatLiveUpdates() {
+  chatThreadState.liveStream?.abort()
+  chatThreadState.liveStream = null
+  stopChatLivePoll()
+}
+
+function startChatLiveUpdates(agent) {
+  stopChatLiveUpdates()
+  const controller = new AbortController()
+  chatThreadState.liveStream = controller
+  readChatStream(agent, controller.signal).catch(() => {}).finally(() => {
+    if (chatThreadState.liveStream !== controller) return
+    chatThreadState.liveStream = null
+    startChatLivePoll()
+  })
+}
+
+async function readChatStream(agent, signal) {
+  const res = await fetch(`/api/messages?agent=${encodeURIComponent(agent)}&limit=${CHAT_PAGE_SIZE}`, {
+    headers: { Accept: 'text/event-stream' }, signal,
+  })
+  if (!res.ok || !res.body || !res.headers.get('Content-Type')?.startsWith('text/event-stream')) return
+  const decoder = new TextDecoder()
+  const reader = res.body.getReader()
+  let buffer = ''
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let end = buffer.indexOf('\n\n')
+      while (end !== -1) {
+        const frame = buffer.slice(0, end)
+        buffer = buffer.slice(end + 2)
+        if (frame.startsWith('data: ')) await applyChatSnapshot(agent, JSON.parse(frame.slice(6)))
+        end = buffer.indexOf('\n\n')
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+
+async function applyChatSnapshot(agent, msgs) {
+  const container = document.getElementById('chatBubbles')
+  if (!container || chatThreadState.agent !== agent || !Array.isArray(msgs)) return
+  const rows = chatThreadState.liveRows
+  const sorted = chatSortAsc(msgs.filter(row => Number.isSafeInteger(row?.id)))
+  if (rows.size >= CHAT_PAGE_SIZE && sorted.length >= CHAT_PAGE_SIZE && !sorted.some(row => rows.has(row.id))) {
+    await fetchChatPage(agent, null, Math.min(chatThreadState.loadedCount + sorted.length, CHAT_LIVE_REDRAW_MAX), 'replace')
+    return
+  }
+  const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 60
+  if (sorted.length) container.querySelector('.activity-empty')?.remove()
+  for (const row of sorted) {
+    const previous = rows.get(row.id)
+    if (previous && previous.status === row.status && previous.content === row.content
+      && previous.result === row.result && previous.completed_at === row.completed_at) continue
+    const nodes = [...container.querySelectorAll(`[data-msg-id="${row.id}"]`)]
+    const html = chatWithReplies([row]).map(buildBubbleHtml).join('')
+    if (nodes.length) {
+      nodes[0].insertAdjacentHTML('beforebegin', html)
+      nodes.forEach(node => node.remove())
+    } else {
+      container.insertAdjacentHTML('beforeend', html)
+    }
+    rows.set(row.id, row)
+    chatThreadState.minLoadedId = Math.min(row.id, chatThreadState.minLoadedId ?? row.id)
+  }
+  chatThreadState.loadedCount = rows.size
+  chatThreadState.liveSig = chatListSig(sorted)
+  if (atBottom) container.scrollTop = container.scrollHeight
+}
+
 // Live refresh of the open thread. Before this the view only changed on the
 // manual reload button, so an agent's reply (or the done badge) stayed
 // invisible until the owner clicked. Polls the newest page; when it differs
@@ -17394,9 +17494,11 @@ async function fetchChatPage(agentName, beforeId, limit, mode) {
     const res = await fetch(url)
     if (!res.ok) throw new Error('HTTP ' + res.status)
     const msgs = await res.json()
+    if (chatThreadState.agent !== agentName || document.getElementById('chatBubbles') !== container) return
     const sorted = Array.isArray(msgs) ? chatSortAsc(msgs) : []
 
     if (mode === 'replace') {
+      chatThreadState.liveRows?.clear()
       if (sorted.length === 0) {
         container.innerHTML = '<p class="activity-empty">' + t('messages.empty_thread') + '</p>'
       } else {
@@ -17425,6 +17527,7 @@ async function fetchChatPage(agentName, beforeId, limit, mode) {
     }
 
     if (sorted.length > 0) {
+      for (const row of sorted) chatThreadState.liveRows?.set(row.id, row)
       const minId = Math.min(...sorted.map(m => m.id))
       if (chatThreadState.minLoadedId === null || minId < chatThreadState.minLoadedId) {
         chatThreadState.minLoadedId = minId
@@ -17436,7 +17539,9 @@ async function fetchChatPage(agentName, beforeId, limit, mode) {
       container.innerHTML = `<p class="activity-empty">Hiba: ${escapeHtml(String(e.message||e))}</p>`
     }
   } finally {
-    chatThreadState.loading = false
+    if (chatThreadState.agent === agentName && document.getElementById('chatBubbles') === container) {
+      chatThreadState.loading = false
+    }
   }
 }
 
@@ -23677,9 +23782,38 @@ function tuGetTimeRange() {
   return { from: undefined, to: undefined }
 }
 
+async function loadTuContext(agent) {
+  const panel = document.getElementById('tuContextPanel')
+  const details = document.getElementById('tuContextDetails')
+  if (!panel || !details) return
+  panel.hidden = true
+  if (!agent) return
+  try {
+    const res = await fetch('/api/token-usage/context?agent=' + encodeURIComponent(agent))
+    if (!res.ok) return
+    const context = await res.json()
+    if (agent !== tuSelectedAgent) return
+    const rows = [
+      [t('tokenUsage.context_tokens'), context.contextTokens == null ? '—' : tuFormatTokens(context.contextTokens)],
+      ...context.instructionFiles.map(file => [file.name, t('tokenUsage.context_estimate', { tokens: tuFormatTokens(Math.ceil(file.bytes / 4)) })]),
+      [t('tokenUsage.context_mcp'), context.projectMcpServers ?? '—'],
+    ]
+    const elements = rows.flatMap(([label, value]) => {
+      const dt = document.createElement('dt')
+      const dd = document.createElement('dd')
+      dt.textContent = label
+      dd.textContent = value
+      return [dt, dd]
+    })
+    details.replaceChildren(...elements)
+    panel.hidden = false
+  } catch { /* the inspector is independent of historical usage */ }
+}
+
 async function loadTokenUsage() {
   const { from, to } = tuGetTimeRange()
   const agent = tuSelectedAgent
+  void loadTuContext(agent)
 
   const params = new URLSearchParams()
   if (from) params.set('from', from)
