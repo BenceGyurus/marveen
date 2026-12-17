@@ -8,6 +8,7 @@ import { isValidModelId, InvalidModelIdError } from '../model-id.js'
 import {
   listAgentNames,
   readAgentRemoteHost,
+  readAgentEngineConfigSafe,
   readAgentModel,
   writeAgentModel,
   resolveModelId,
@@ -25,7 +26,9 @@ import {
 import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { paneLooksIdle } from '../pane-state.js'
 import { readModelFallbackConfig } from './model-fallback-store.js'
-import { detectsUsageLimit, decideModelAction } from '../model-fallback.js'
+import { detectsUsageLimit, detectsAlternateUsageLimit, decideModelAction, type ModelFallbackConfig } from '../model-fallback.js'
+import { getCliTypeForModel, resolveCliBinary } from '../cli-detector.js'
+import { getHeadlessAgentState } from './headless-runner.js'
 import { whileNotFrozen } from './fleet-freeze.js'
 
 // Drives the model-fallback-on-limit feature (see src/model-fallback.ts for the
@@ -167,7 +170,7 @@ async function checkAgent(
   name: string,
   nowMs: number,
   revertAfterMs: number,
-  chain: string[],
+  cfg: ModelFallbackConfig,
   prefetched?: { running?: boolean; hasPane?: boolean; pane?: string | null },
 ): Promise<void> {
   // Sub-agents must be up; the main session is launchd-managed (always present).
@@ -181,8 +184,19 @@ async function checkAgent(
   const pane = prefetched?.hasPane ? prefetched.pane : capturePane(session, host)
   if (pane == null) return
 
-  const limitDetected = detectsUsageLimit(pane)
   const currentModel = readModelFor(name)
+  const provider = getCliTypeForModel(currentModel)
+  const headless = getHeadlessAgentState(name)
+  if (name !== MAIN_AGENT_ID && readAgentEngineConfigSafe(name).engine === 'codex') return
+  const limitDetected = provider === 'claude'
+    ? detectsUsageLimit(pane)
+    : headless ? headless.quotaReached === true : pane.split('\n').slice(-12).some(detectsAlternateUsageLimit)
+  const mayUse = (model: string): boolean => {
+    const candidate = getCliTypeForModel(model)
+    if (candidate === provider) return true
+    return name === MAIN_AGENT_ID && cfg.allowCrossProvider === true && resolveCliBinary(candidate) !== null
+  }
+  const chain = cfg.chain.filter((model, index) => index === 0 || model === currentModel || mayUse(model))
   const action = decideModelAction({
     limitDetected,
     currentModel,
@@ -191,11 +205,11 @@ async function checkAgent(
     now: nowMs,
     revertAfterMs,
   })
-  if (action.kind === 'none') return
+  if (action.kind === 'none' || !mayUse(action.model)) return
 
   // Downgrade may run on a limit-paused pane (which reads idle); revert must not
   // cut a live turn. Both go through restart, so require idle for both.
-  if (!paneLooksIdle(pane)) {
+  if (headless ? headless.status !== 'idle' : !paneLooksIdle(pane)) {
     logger.info({ name, action: action.kind }, 'model-fallback: action due but pane busy, deferring')
     return
   }
@@ -210,6 +224,11 @@ async function checkAgent(
       'model-fallback: switched model',
     )
   } catch (err) {
+    try {
+      if (readModelFor(name) === action.model) writeModelFor(name, currentModel)
+    } catch (rollbackErr) {
+      logger.error({ err: rollbackErr, name }, 'model-fallback: failed to restore configured model')
+    }
     logger.warn({ err, name }, 'model-fallback: switch failed')
   }
 }
@@ -251,11 +270,11 @@ export function startModelFallbackRunner(): NodeJS.Timeout {
         }
         return { running, panes }
       })
-      try { await checkAgent(MAIN_AGENT_ID, now, revertAfterMs, cfg.chain, { hasPane: preloaded.panes.has(MAIN_AGENT_ID), pane: preloaded.panes.get(MAIN_AGENT_ID) }) }
+      try { await checkAgent(MAIN_AGENT_ID, now, revertAfterMs, cfg, { hasPane: preloaded.panes.has(MAIN_AGENT_ID), pane: preloaded.panes.get(MAIN_AGENT_ID) }) }
       catch (err) { logger.debug({ err }, 'model-fallback: main check error') }
       for (const name of subNames) {
         try {
-          await checkAgent(name, now, revertAfterMs, cfg.chain, {
+          await checkAgent(name, now, revertAfterMs, cfg, {
             running: preloaded.running.has(name),
             hasPane: preloaded.panes.has(name),
             pane: preloaded.panes.get(name),

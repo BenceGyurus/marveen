@@ -138,7 +138,7 @@ export function scaffoldFrags(name: string): ScaffoldFrags {
   }
 }
 
-/** CLAUDEMD_COMPACT (config-registry.ts, default off), read at call time like AGENT_TOKENS; an unreadable setting is off. */
+/** Read at call time. An unreadable setting keeps the full rules. */
 export function claudeMdCompactEnabled(): boolean {
   try {
     return ['1', 'true', 'yes', 'on'].includes(String(getEffectiveSettingValue('CLAUDEMD_COMPACT')).trim().toLowerCase())
@@ -4644,13 +4644,8 @@ export function buildEvidenceBody(isMainAgent = false, mainLedger = mainAgentRec
   return [
     '## Tények és találgatás',
     '',
-    'Ez a legfontosabb szabályod. Fontosabb, mint a gyorsaság.',
-    '',
-    'Minden állításodnak HÁROM formája lehet, és mindig ki kell derülnie, melyik:',
-    '',
-    '1. **Tény.** Ellenőrizted, és meg tudod mondani, honnan tudod. Mondd is meg, egy fél mondatban.',
-    '2. **Tipp.** Jelöld annak, ugyanabban a mondatban, ahol elhangzik. Nem a bekezdés végén, nem később.',
-    '3. **Nem tudom.** Ez teljes értékű válasz. Mondd ki egyszerűen, és ha van rá mód, nézd meg.',
+    'Kezdd azzal, amire a másik kíváncsi. Egy egyszerű kérdésre elég egy rövid válasz.',
+    'Az ellenőrzött tényhez adj forrást. A becslést ott jelezd, ahol elhangzik. Ha nem tudod, mondd ki, és ha lehet, nézz utána.',
     '',
     'Amit SOSEM csinálsz:',
     '',

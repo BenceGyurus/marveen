@@ -12,6 +12,7 @@
 // clock, tmux, or the filesystem. The I/O (capture-pane, model write, restart)
 // lives in src/web/model-fallback-runner.ts; the config store lives in
 // src/web/model-fallback-store.ts.
+import { isValidModelId } from './model-id.js'
 
 // Resolved full model IDs, mirroring MODEL_ALIASES in src/web/agent-config.ts.
 // chain[0] is the primary (what we revert UP to); each subsequent entry is the
@@ -30,6 +31,8 @@ export const DEFAULT_REVERT_AFTER_MINUTES = 330
 export interface ModelFallbackConfig {
   /** Master toggle. When false no agent is ever auto-switched. */
   enabled: boolean
+  /** Cross-provider handoff is an explicit opt-in for the main agent. */
+  allowCrossProvider?: boolean
   /** Primary-first model chain. Downgrades walk forward; revert goes to [0]. */
   chain: string[]
   /** Minutes a downgraded agent must stay limit-free before climbing back. */
@@ -48,7 +51,7 @@ export function normalizeModelFallbackConfig(raw: unknown): ModelFallbackConfig 
   const enabled = o.enabled === true
   let chain = DEFAULT_MODEL_FALLBACK.chain
   if (Array.isArray(o.chain)) {
-    const cleaned = o.chain.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+    const cleaned = [...new Set(o.chain.map(m => typeof m === 'string' ? m.trim() : m).filter(isValidModelId))]
     // A chain needs at least a primary + one fallback to be meaningful.
     if (cleaned.length >= 2) chain = cleaned
   }
@@ -56,7 +59,7 @@ export function normalizeModelFallbackConfig(raw: unknown): ModelFallbackConfig 
   if (typeof o.revertAfterMinutes === 'number' && Number.isFinite(o.revertAfterMinutes) && o.revertAfterMinutes > 0) {
     revertAfterMinutes = Math.floor(o.revertAfterMinutes)
   }
-  return { enabled, chain, revertAfterMinutes }
+  return { enabled, chain, revertAfterMinutes, ...(o.allowCrossProvider === true ? { allowCrossProvider: true } : {}) }
 }
 
 // The Claude Code usage-limit banner appears at the bottom of the pane (above
@@ -116,6 +119,10 @@ const EXTRA_USAGE_EXHAUSTED_RX =
  */
 export function detectsUsageLimit(pane: string): boolean {
   return usageLimitBannerLine(pane) !== null
+}
+
+export function detectsAlternateUsageLimit(line: string): boolean {
+  return /^(?:usage_limit_reached\b|(?:⚠\s*)?individual quota reached\b|you(?:['’]ve| have) hit your usage limit\b)/i.test(line.trim())
 }
 
 /**

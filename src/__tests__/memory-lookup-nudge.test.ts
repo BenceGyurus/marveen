@@ -36,16 +36,18 @@ describe('memory-lookup-nudge: speaks on a human message', () => {
     const { out, code } = hook(channel())
     expect(code).toBe(0)
     expect(out).toContain('[memoria-szetnezes]')
-    expect(out).toContain('curl -s -G -D')
-    expect(out).toContain('--data-urlencode "q=KULCSSZO"')
-    expect(out).toContain("grep -i '^x-memory-search'")
-    expect(out).toContain('strict=1')
-    // The raw-accent trap: q must never be glued into the URL.
-    expect(out).not.toMatch(/api\/memories\?[^"]*q=/)
+    expect(out).toMatch(/marveen-api\.sh.* memory-search \S+ "KULCSSZO" --limit 5/)
+    expect(out).toContain('--strict')
   })
 
   it('a bare terminal prompt (the owner at the dashboard) gets it too', () => {
     expect(hook('Nézd meg, mit írtunk Ádámnak a warm memóriáról').out).toContain('[memoria-szetnezes]')
+  })
+
+  it('skips standalone acknowledgments and keeps questions that follow them', () => {
+    expect(hook('Köszi!').out).toBe('')
+    expect(hook(channel('OK.')).out).toBe('')
+    expect(hook(channel('Köszi! Hol tart a telepítés?')).out).toContain('memory-search')
   })
 
   // #1559 review, second round: with no token and nobody on the port, a side channel
@@ -81,18 +83,9 @@ describe('memory-lookup-nudge: speaks on a human message', () => {
         child.stdin.end(JSON.stringify({ prompt: channel(), cwd: join(root, 'agents', 'samu') }))
       })
       await new Promise((r) => setTimeout(r, 500)) // a detached side channel gets its chance too
-      const token = join(root, 'store', '.dashboard-token')
       expect(requests).toBe(0)
       expect(out).not.toContain('TITKOS-HOT-MEMORIA-TARTALOM')
-      expect(out).toBe(
-        '[memoria-szetnezes] Emberi uzenet: mielott valaszolsz, nezd meg, van-e rola emleked. ' +
-          'A kulcsszot te valaszd (nev, tema), ne a mondat toltelekszavait.\n' +
-          `curl -s -G -D /tmp/mem-fejlec-samu.txt -H "Authorization: Bearer $(cat ${token})" ` +
-          `--data-urlencode "agent=samu" --data-urlencode "q=KULCSSZO" "http://localhost:${port}/api/memories"\n` +
-          "grep -i '^x-memory-search' /tmp/mem-fejlec-samu.txt  " +
-          '(relaxed=true = kozelites, nem bizonyitek; hiany-allitashoz: --data-urlencode "strict=1"; ' +
-          'idoszak: date=tegnap | since= until=)\n',
-      )
+      expect(out).toContain(`${join(root, 'scripts', 'marveen-api.sh')} memory-search samu "KULCSSZO"`)
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
@@ -117,15 +110,15 @@ describe('memory-lookup-nudge: speaks on a human message', () => {
 
   it('stays short: one fixed block, well under the token ceiling', () => {
     const { out } = hook(channel())
-    expect(out.trim().split('\n').length).toBe(3)
+    expect(out.trim().split('\n').length).toBe(1)
     // the hook prints its own path once: measure with a fixed-length stand-in, so a long checkout or worktree name cannot fail it
-    expect(out.split(ROOT).join('/home/user/marveen').length).toBeLessThan(600)
+    expect(out.split(ROOT).join('/home/user/marveen').length).toBeLessThan(240)
   })
 
   it('names the agent from the cwd, and the main agent at the install root', () => {
-    expect(hook(channel(), join(ROOT, 'agents', 'samu')).out).toContain('"agent=samu"')
-    expect(hook(channel(), join(ROOT, 'agents', 'samu', 'sub', 'dir')).out).toContain('"agent=samu"')
-    expect(hook(channel(), ROOT, { MAIN_AGENT_ID: 'fomenet' }).out).toContain('"agent=fomenet"')
+    expect(hook(channel(), join(ROOT, 'agents', 'samu')).out).toContain('memory-search samu ')
+    expect(hook(channel(), join(ROOT, 'agents', 'samu', 'sub', 'dir')).out).toContain('memory-search samu ')
+    expect(hook(channel(), ROOT, { MAIN_AGENT_ID: 'fomenet' }).out).toContain('memory-search fomenet ')
   })
 })
 

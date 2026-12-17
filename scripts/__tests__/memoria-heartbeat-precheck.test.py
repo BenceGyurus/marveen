@@ -93,6 +93,26 @@ class Base(unittest.TestCase):
         return r.returncode, r.stdout.strip(), log
 
 class DecisionTest(Base):
+    def test_codex_quiet_window_skips_but_a_new_prompt_runs(self):
+        codex = os.path.join(self.tmp.name, 'codex')
+        day = os.path.join(codex, 'sessions', '2026', '12', '17')
+        os.makedirs(day)
+        path = os.path.join(day, 'rollout-test.jsonl')
+        with open(path, 'w') as stream:
+            for record in (
+                {'type': 'session_meta', 'payload': {'cwd': self.tmp.name}},
+                {'type': 'event_msg', 'timestamp': iso(self.last + 2), 'payload': {'type': 'task_complete'}},
+            ):
+                stream.write(json.dumps(record) + '\n')
+        env = {'MHP_ROOT': self.tmp.name, 'MHP_TRANSCRIPT_DIR': '', 'CODEX_HOME': codex, 'MHP_CLI_TYPE': 'codex'}
+        self.assertEqual(self.invoke(env)[1], 'SKIP')
+        with open(path, 'a') as stream:
+            stream.write(json.dumps({'type': 'event_msg', 'timestamp': iso(self.last + 10),
+                                     'payload': {'type': 'user_message', 'message': 'New work'}}) + '\n')
+        _, out, log = self.invoke(env)
+        self.assertEqual(out, '')
+        self.assertEqual(log['prompts'], 1)
+
     # --- the decision ---------------------------------------------------
 
     def test_empty_window_live_skips(self):

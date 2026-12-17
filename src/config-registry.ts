@@ -1809,12 +1809,12 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     secret: false,
     requiresRestart: false,
   },
-  // Opt-in, read per start by agent-scaffold.ts (claudeMdCompactEnabled). Off == every CLAUDE.md byte-identical.
+  // Read per start by agent-scaffold.ts. The full rules remain available on demand.
   {
     key: 'CLAUDEMD_COMPACT',
     type: 'boolean',
-    default: '0',
-    description: 'Tömör CLAUDE.md. Bekapcsolva tíz generált szakasz (autonómia, skill-útvonal, AUTH, gyerek-claude, üzenet-lezárás, X-Agent-Id, háttér-mentés, fordított perjel, tényváltozás, a segéd) a CLAUDE.md-ben csak egy rövid szabályt hordoz, a teljes szöveg pedig a mellette álló CLAUDE-details.md-be kerül (ezt a Claude Code nem tölti be magától, az ügynök szükség esetén olvassa el). Kikapcsolva (alapértelmezés) minden szakasz teljes szövege a CLAUDE.md-ben áll, mint eddig. Az ügynökök következő indításakor, a fő ügynöknél a dashboard újraindításakor lép életbe.',
+    default: '1',
+    description: 'A generált szabályok rövid változata kerül a CLAUDE.md-be. A részletes szöveget az ügynök szükség esetén a CLAUDE-details.md-ből olvassa. Kikapcsolva a teljes szöveg a CLAUDE.md-ben marad. A változás az ügynök következő indításakor, a fő ügynöknél a dashboard újraindításakor lép életbe.',
     module: 'agents',
     secret: false,
     requiresRestart: false,

@@ -9,13 +9,10 @@ inbound message in its window; 131 rounds had neither and all 131 ended
 review. Only an EMPTY window counts: some productive rounds followed just 1-3
 tool calls, so "little work" is not a safe signal.
 
-Install-agnostic: the install root is this file's grandparent (scripts/
-prechecks/ -> root); the main agent's transcripts are looked up under every
-config root the dashboard itself considers (~/.claude, <root>/.channels-config,
-MAIN_AGENT_CONFIG_DIR from the environment or <root>/.env), in the folder
-Claude Code names after the root (every character other than a letter, a
-digit or "-" becomes "-"). Activity in ANY candidate counts, so a wrong guess
-can only make the round run, never skip it.
+The wrapper selects the main agent's CLI. Claude Code uses the candidate
+config roots under ~/.claude, .channels-config and MAIN_AGENT_CONFIG_DIR.
+Codex matches each session's working directory. Antigravity uses the CLI's
+last conversation for this project's working directory.
 
 Contract (schedule-runner.ts runPreCheck): stdout "SKIP" skips the LLM round,
 anything else (or a non-zero exit, a crash, a timeout) runs it. This script
@@ -129,10 +126,76 @@ def user_text(content):
     return ' '.join(x.get('text', '') for x in (content or []) if isinstance(x, dict) and x.get('type') == 'text')
 
 
+def alternate_transcript_paths(provider):
+    if provider == 'codex':
+        home = os.environ.get('CODEX_HOME') or env_file_value('CODEX_HOME') or os.path.expanduser('~/.codex')
+        return glob.glob(os.path.join(home, 'sessions', '*', '*', '*', 'rollout-*.jsonl'))
+    home = os.path.expanduser('~/.gemini/antigravity-cli')
+    with open(os.path.join(home, 'cache', 'last_conversations.json'), encoding='utf-8') as stream:
+        conversations = json.load(stream)
+    conversation = conversations.get(ROOT) or conversations.get(os.path.realpath(ROOT))
+    if not isinstance(conversation, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', conversation):
+        raise ValueError('no Antigravity conversation for the main agent')
+    return [os.path.join(home, 'brain', conversation, '.system_generated', 'logs', 'transcript.jsonl')]
+
+
+def count_alt_row(provider, row, counts):
+    kind = row.get('type')
+    prompt = ''
+    tools = []
+    if provider == 'codex':
+        payload = row.get('payload') or {}
+        if kind == 'event_msg' and payload.get('type') == 'user_message':
+            prompt = payload.get('message') or ''
+        if kind == 'response_item' and payload.get('type') in ('function_call', 'custom_tool_call', 'web_search_call'):
+            tools = [payload]
+    else:
+        if kind == 'USER_INPUT':
+            prompt = row.get('content') or ''
+            request = re.search(r'<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>', prompt)
+            if request:
+                prompt = request.group(1)
+        if kind == 'PLANNER_RESPONSE':
+            tools = row.get('tool_calls') or []
+    counts['tool_uses'] += sum(STAMP_FILE_NAME not in json.dumps(tool) for tool in tools)
+    text = prompt.lstrip()
+    if text.startswith(('[Inbox]', '<channel')):
+        counts['inbox'] += 1
+    elif text and not text.startswith(('SCHEDULED TASK NOTICE', '<scheduled-task', '<environment_context', '<system-reminder')):
+        counts['prompts'] += 1
+
+
+def count_alternate_activity(provider, since, counts):
+    for path in alternate_transcript_paths(provider):
+        if os.path.islink(path) or os.path.getmtime(path) < since:
+            continue
+        with open(path, encoding='utf-8', errors='replace') as stream:
+            if provider == 'codex':
+                first = json.loads(stream.readline())
+                cwd = (first.get('payload') or {}).get('cwd')
+                if first.get('type') != 'session_meta' or not cwd or os.path.realpath(cwd) != os.path.realpath(ROOT):
+                    continue
+            counts['files'] += 1
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                ts = row.get('created_at') or row.get('timestamp')
+                if not ts or parse_ts(ts) <= since:
+                    continue
+                counts['fresh_rows'] += 1
+                count_alt_row(provider, row, counts)
+    return counts
+
+
 def count_activity(since):
     """Main-session work after `since`: tool calls (the stamp itself excluded),
     [Inbox] nudges, and direct (non-scheduled, non-meta) user prompts."""
     counts = {'tool_uses': 0, 'inbox': 0, 'prompts': 0, 'files': 0, 'fresh_rows': 0}
+    provider = os.environ.get('MHP_CLI_TYPE') or 'claude'
+    if provider in ('codex', 'agy'):
+        return count_alternate_activity(provider, since, counts)
     paths = [p for d in transcript_dirs() for p in glob.glob(os.path.join(d, '*.jsonl'))]
     if not paths:
         raise FileNotFoundError('no main-agent transcript folder found')

@@ -10,7 +10,8 @@ Hungarian text either. So this hook injects NO memory content. It injects a
 short, fixed instruction with the correct search recipe, and the agent picks the
 keyword (a name, a topic), which it does far better than a word list.
 
-When it speaks: a channel message (<channel ...>) or a bare terminal prompt.
+When it speaks: a channel message (<channel ...>) or a bare terminal prompt,
+except for short, standalone acknowledgments.
 When it stays silent: inter-agent traffic (<trusted-peer>, <untrusted>,
 [Uzenet @...]), scheduled tasks, the agent's own task notices, system-style
 prompts that start with "[" (context guard, recovery brief, inbox nudges,
@@ -21,6 +22,8 @@ carries a 3 s timeout, and the hook does no network or DB work at all.
 """
 import json
 import os
+import re
+import shlex
 import sys
 
 MACHINE_MARKERS = (
@@ -88,15 +91,26 @@ def is_human(prompt):
     return not text.startswith("[") and not text.startswith("/")
 
 
-def nudge(agent, port, token_path):
+ACKNOWLEDGMENTS = frozenset({
+    "ok", "okay", "oké", "rendben", "köszi", "köszönöm", "köszi szépen",
+    "köszönöm szépen", "thanks", "thank you", "got it", "👍",
+})
+CHANNEL_MESSAGE = re.compile(r"<channel\s[^>]*>(.*?)</channel>", re.DOTALL)
+
+
+def is_acknowledgment(prompt):
+    text = prompt.strip()
+    channel = CHANNEL_MESSAGE.fullmatch(text)
+    if channel:
+        text = channel.group(1).strip()
+    return " ".join(text.rstrip(".!").casefold().split()) in ACKNOWLEDGMENTS
+
+
+def nudge(agent):
+    helper = shlex.quote(os.path.join(_project_root(), "scripts", "marveen-api.sh"))
     return (
-        "[memoria-szetnezes] Emberi uzenet: mielott valaszolsz, nezd meg, van-e rola emleked. "
-        "A kulcsszot te valaszd (nev, tema), ne a mondat toltelekszavait.\n"
-        f'curl -s -G -D /tmp/mem-fejlec-{agent}.txt -H "Authorization: Bearer $(cat {token_path})" '
-        f'--data-urlencode "agent={agent}" --data-urlencode "q=KULCSSZO" "http://localhost:{port}/api/memories"\n'
-        f"grep -i '^x-memory-search' /tmp/mem-fejlec-{agent}.txt  "
-        "(relaxed=true = kozelites, nem bizonyitek; hiany-allitashoz: --data-urlencode \"strict=1\"; "
-        "idoszak: date=tegnap | since= until=)"
+        f'[memoria-szetnezes] bash {helper} memory-search {shlex.quote(agent)} "KULCSSZO" --limit 5 '
+        "(név vagy téma). A közelítő találat támpont; hiány megállapításához használd a --strict opciót."
     )
 
 
@@ -104,12 +118,10 @@ def main():
     try:
         payload = json.load(sys.stdin)
         prompt = payload.get("prompt") or ""
-        if not is_human(prompt):
+        if not is_human(prompt) or is_acknowledgment(prompt):
             sys.exit(0)
         agent = agent_id(payload.get("cwd") or os.getcwd())
-        port = _env_value("WEB_PORT", "3420")
-        token_path = os.path.join(_project_root(), "store", ".dashboard-token")
-        print(nudge(agent, port, token_path))
+        print(nudge(agent))
     except SystemExit:
         raise
     except Exception:

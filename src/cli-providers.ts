@@ -1034,6 +1034,7 @@ const agyAdapter: CliProviderAdapter = {
     const transcriptEvents: RawTranscriptEventItem[] = []
     const model = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined
     let isTurnActivity = false
+    let contextTokens: number | undefined
 
     if (type === 'USER_INPUT') {
       const rawContent = typeof entry.content === 'string' ? entry.content : ''
@@ -1046,6 +1047,9 @@ const agyAdapter: CliProviderAdapter = {
       }
     } else if (type === 'PLANNER_RESPONSE') {
       isTurnActivity = true
+      const input = Number(entry.input_tokens) || 0
+      const cached = Number(entry.cache_read_tokens) || 0
+      if (input + cached > 0 && Number.isSafeInteger(input + cached)) contextTokens = input + cached
       if (typeof entry.thinking === 'string' && entry.thinking.trim()) {
         transcriptEvents.push({
           ts: tsIso,
@@ -1078,6 +1082,7 @@ const agyAdapter: CliProviderAdapter = {
       tsIso,
       tsMs,
       ...(model !== undefined ? { model } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(isTurnActivity ? { isTurnActivity: true } : {}),
       timelineItems,
       transcriptEvents,

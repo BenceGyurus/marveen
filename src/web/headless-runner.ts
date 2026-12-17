@@ -9,6 +9,10 @@ import { MAIN_AGENT_ID, STORE_DIR } from '../config.js'
 import { logger } from '../logger.js'
 import { atomicWriteFileSync } from './atomic-write.js'
 import { fleetGovernor, type TurnPriority } from './fleet-governor.js'
+import { prepareHeadlessHandoff } from './headless-context.js'
+import { readContextTokensFromProjectDir } from './active-model.js'
+import { readEnvFile } from '../env.js'
+import { detectsAlternateUsageLimit } from '../model-fallback.js'
 
 export interface HeadlessAgentConfig {
   name: string
@@ -41,6 +45,7 @@ export interface HeadlessAgentState {
   hasPriorTurn: boolean
   logLines: string[]
   lastError: string | null
+  quotaReached?: boolean
 }
 
 const MAX_LOG_LINES = 200
@@ -316,6 +321,7 @@ function parseCodexJsonlLine(line: string, state: HeadlessAgentState, textOut: s
       return
     }
     if (ev.type === 'error' && typeof ev.message === 'string') {
+      if (detectsAlternateUsageLimit(ev.message)) state.quotaReached = true
       appendLog(state, `[error] ${ev.message}`)
     }
   } catch {
@@ -340,20 +346,34 @@ export async function runOneHeadlessTurn(
     return { ok: false, text: '', error: err }
   }
 
+  const env = buildHeadlessChildEnv(process.env, state.env)
+  let handoff: string | null = null
+  if (state.hasPriorTurn && state.lastTurnAt !== null && byName.get(state.name) === state) {
+    const settings = readEnvFile(['MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES', 'MARVEEN_HEADLESS_ROTATE_TOKENS'])
+    const idleMinutes = Number(env.MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES ?? settings.MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES)
+    const tokenLimit = Number(env.MARVEEN_HEADLESS_ROTATE_TOKENS ?? settings.MARVEEN_HEADLESS_ROTATE_TOKENS)
+    const now = Date.now()
+    if (Number.isFinite(idleMinutes) && idleMinutes > 0 && Number.isSafeInteger(tokenLimit) && tokenLimit > 0
+      && now - state.lastTurnAt >= idleMinutes * 60_000) {
+      handoff = prepareHeadlessHandoff({
+        directory: state.dir, now, lastTurnAt: state.lastTurnAt, tokenLimit, idleMinutes,
+        contextTokens: readContextTokensFromProjectDir(state.dir),
+      })
+    }
+  }
   const spec = buildHeadlessTurnSpec({
     cliType: state.cliType,
     bin,
     cleanModel: state.cleanModel,
-    prompt,
+    prompt: handoff ? `${handoff}\n\n${prompt}` : prompt,
     skipPermissions: state.skipPermissions,
-    threadId: state.threadId,
-    hasPriorTurn: state.hasPriorTurn,
+    threadId: handoff ? null : state.threadId,
+    hasPriorTurn: !handoff && state.hasPriorTurn,
     telegramStateDir: state.telegramStateDir,
     disableTelegram: !state.telegramStateDir,
   })
 
   const timeoutMs = opts.timeoutMs ?? (Number(process.env.MARVEEN_HEADLESS_TURN_TIMEOUT_MS) || DEFAULT_TURN_TIMEOUT_MS)
-  const env = buildHeadlessChildEnv(process.env, state.env)
   const wrapper = resolveHeadroomWrap(state.cliType, {
     env,
     hasCustomBaseUrl: Boolean(state.cliType === 'codex' ? env.OPENAI_BASE_URL : env.GEMINI_API_BASE),
@@ -369,12 +389,17 @@ export async function runOneHeadlessTurn(
   state.status = 'working'
   state.turnStartedAt = Date.now()
   state.lastError = null
+  state.quotaReached = false
   appendLog(state, `> ${prompt.split('\n')[0]?.slice(0, 140) ?? '(prompt)'}`)
 
   return new Promise((resolve) => {
     let failure: string | undefined
     let forceTimer: ReturnType<typeof setTimeout> | undefined
     const previousThreadId = state.threadId
+    if (handoff) {
+      state.threadId = null
+      appendLog(state, '[context] Started a fresh session with HANDOFF.md')
+    }
     const textChunks: string[] = []
     let stdoutBuf = ''
 
@@ -426,6 +451,7 @@ export async function runOneHeadlessTurn(
 
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
       const str = chunk.trim()
+      if (str.split('\n').some(detectsAlternateUsageLimit)) state.quotaReached = true
       if (str) appendLog(state, `[stderr] ${str}`)
     })
 
@@ -448,6 +474,7 @@ export async function runOneHeadlessTurn(
         state.lastError = failure
         appendLog(state, `[error] ${failure}`)
       } else {
+        state.quotaReached = false
         state.hasPriorTurn = true
         if (byName.get(state.name) === state) savePersistedSession(state.name, state.threadId, true)
         appendLog(state, `[done] turn #${state.turnCount} complete`)
