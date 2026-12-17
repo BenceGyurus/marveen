@@ -970,6 +970,7 @@ const NAV_I18N = {
 function renderNav() {
   document.querySelectorAll('.sb-link[data-page] .sb-label').forEach((span) => {
     const page = span.closest('[data-page]')?.dataset?.page
+    span.closest('[data-page]').setAttribute('href', '#' + page)
     if (page && NAV_I18N[page]) span.textContent = t(NAV_I18N[page])
   })
 }
@@ -2766,7 +2767,7 @@ function wireKanbanColumnDnD(col) {
 function kanbanAskWaitReason(card) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div')
-    overlay.className = 'modal-overlay active kanban-wait-modal-overlay'
+    overlay.className = 'modal-overlay kanban-wait-modal-overlay'
     overlay.innerHTML = `
       <div class="modal kanban-wait-modal" role="dialog" aria-modal="true" aria-labelledby="kanbanWaitTitle">
         <div class="modal-header"><h3 id="kanbanWaitTitle">${t('kanban.wait.question')}</h3></div>
@@ -2804,8 +2805,8 @@ function kanbanAskWaitReason(card) {
       if (kind === 'card') resolveCard()
       ok.disabled = (kind === 'external' && !externalInput.value.trim()) || (kind === 'card' && !matchedCard) || (kind === 'date' && !dateInput.value)
     }
-    const finish = (value) => { document.removeEventListener('keydown', keydown); overlay.remove(); resolve(value) }
-    const keydown = (event) => { if (event.key === 'Escape') finish(null) }
+    const finish = (value) => { closeModal(overlay); overlay.remove(); resolve(value) }
+    overlay._dismiss = () => finish(null)
     overlay.addEventListener('click', (event) => { if (event.target === overlay) finish(null) })
     overlay.querySelector('.wait-cancel').addEventListener('click', () => finish(null))
     overlay.querySelectorAll('input').forEach((input) => input.addEventListener('input', update))
@@ -2822,8 +2823,8 @@ function kanbanAskWaitReason(card) {
       }
       finish(wait)
     })
-    document.addEventListener('keydown', keydown)
     update()
+    openModal(overlay)
   })
 }
 
@@ -4146,16 +4147,42 @@ let wizardTextsLoaded = false
 let wizardPersonalityPending = null
 
 // === Modal helpers ===
+function topModalOverlay() {
+  return [...document.querySelectorAll('.modal-overlay.active:not([hidden])')]
+    .filter(overlay => overlay.getClientRects().length)
+    .reduce((top, overlay) => !top || Number(getComputedStyle(overlay).zIndex) >= Number(getComputedStyle(top).zIndex) ? overlay : top, null)
+}
 function openModal(overlay) {
+  if (!overlay.classList.contains('active') || overlay.hidden) {
+    overlay._returnFocus = document.activeElement
+    const top = topModalOverlay()
+    overlay.style.zIndex = String(Math.max(Number(getComputedStyle(overlay).zIndex) || 1000, top ? Number(getComputedStyle(top).zIndex) + 1 : 1000))
+  }
+  overlay.hidden = false
   overlay.classList.add('active')
+  const dialog = overlay.querySelector('.modal, .modal-content') || overlay
+  if (!overlay.querySelector('[role="dialog"]') && !overlay.hasAttribute('role')) {
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    const heading = dialog.querySelector('h2, h3')
+    if (heading) dialog.setAttribute('aria-label', heading.textContent)
+  }
+  dialog.setAttribute('tabindex', '-1')
+  overlay.querySelectorAll('.modal-close').forEach(button => button.setAttribute('aria-label', t('common.btn.close')))
   document.body.style.overflow = 'hidden'
   // What the fields held when the modal opened (an edit modal is filled before this), so closing it
   // asks only about real changes, not about text it was opened with.
   overlay._openValues = new Map(unsavedInputFields(overlay).map(f => [f, f.value]))
+  const initial = overlay.querySelector('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')
+  ;(initial || dialog).focus({ preventScroll: true })
 }
 function closeModal(overlay) {
   overlay.classList.remove('active')
-  document.body.style.overflow = ''
+  overlay.hidden = true
+  const top = topModalOverlay()
+  document.body.style.overflow = top ? 'hidden' : ''
+  const previous = overlay._returnFocus
+  if (previous?.isConnected && (!top || top.contains(previous))) previous.focus({ preventScroll: true })
   // Skill modal is used by two distinct callers (Agent detail + Skills
   // page). Reset the scope on every close path -- explicit button,
   // click-outside, Esc, programmatic -- so the next opener cannot
@@ -4208,9 +4235,14 @@ async function confirmUnsavedInputClose(overlay) {
 // Every way of closing a guarded modal goes through here: the backdrop click, its own close button,
 // and Escape. Before, only the backdrop asked, so the close button or Escape still dropped the input.
 async function requestOverlayClose(overlay) {
-  const check = overlay._closeCheck
-  if (check && !(await check())) return
-  closeModal(overlay)
+  if (overlay._dismiss) { overlay._dismiss(); return }
+  if (overlay._closing) return
+  overlay._closing = true
+  try {
+    const check = overlay._closeCheck
+    if (check && !(await check())) return
+    closeModal(overlay)
+  } finally { overlay._closing = false }
 }
 
 // Registers the modal's question (by default the unsaved-input one; a modal that knows better, like
@@ -4267,14 +4299,34 @@ attachOverlayCloseGuard(agentWizardOverlay)
 attachOverlayCloseGuard(agentDetailOverlay)
 attachOverlayCloseGuard(skillModalOverlay)
 
-// Close all modals on Escape. A confirmDialog on top answers its own Escape as a "no", so the modal
-// under it stays open (closing it too would drop the input the dialog was protecting). A guarded
-// modal asks first, as its backdrop and close button do.
-document.addEventListener('keydown', async (e) => {
-  if (e.key !== 'Escape') return
-  if (document.querySelector('.confirm-dialog')) return
-  for (const o of document.querySelectorAll('.modal-overlay.active')) await requestOverlayClose(o)
-})
+function handleModalKeydown(e) {
+  if (e.key !== 'Escape' && e.key !== 'Tab') return
+  const overlay = topModalOverlay()
+  if (!overlay) {
+    if (e.key === 'Escape' && sidebarEl?.classList.contains('open')) {
+      setSidebarOpen(false)
+      mobileMenuBtn?.focus()
+    }
+    return
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    // Setup dismissal also persists the owner's choice to the server.
+    if (overlay.id === 'onboardingOverlay') dismissOnboarding()
+    else void requestOverlayClose(overlay)
+    return
+  }
+  const items = [...overlay.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+    .filter(el => !el.disabled && el.getClientRects().length)
+  const first = items[0]
+  const last = items[items.length - 1]
+  const active = document.activeElement
+  if (!first) { e.preventDefault(); return }
+  if (e.shiftKey && (active === first || !overlay.contains(active))) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && (active === last || !overlay.contains(active))) { e.preventDefault(); first.focus() }
+}
+document.addEventListener('keydown', handleModalKeydown, true)
 
 // === Avatar Gallery ===
 function populateAvatarGrid() {
@@ -7700,11 +7752,7 @@ async function openOpenrouterModal() {
   // <body> so it renders full-viewport regardless of which tab is active.
   if (modal.parentElement !== document.body) document.body.appendChild(modal)
   if (agentEl) agentEl.textContent = (currentAgent && (currentAgent.displayName || currentAgent.name)) || t('openrouter.modal.agent_fallback')
-  // Two competing .modal-overlay CSS rules: one hides via [hidden], the other
-  // via opacity/visibility (toggled by .active). Set both so the modal shows
-  // regardless of which rule wins the cascade.
-  modal.hidden = false
-  modal.classList.add('active')
+  openModal(modal)
   listEl.innerHTML = '<div style="padding:14px;color:var(--text-muted);font-size:13px">' + escapeHtml(t('openrouter.modal.loading')) + '</div>'
   if (searchEl) searchEl.value = ''
   if (freeEl) freeEl.checked = false
@@ -7810,7 +7858,7 @@ async function toggleCuratedModel(id, name, checked) {
 
 function closeOpenrouterModal() {
   const modal = document.getElementById('openrouterModal')
-  if (modal) { modal.hidden = true; modal.classList.remove('active') }
+  if (modal) closeModal(modal)
 }
 
 document.getElementById('openrouterBrowseBtn')?.addEventListener('click', openOpenrouterModal)
@@ -9299,8 +9347,10 @@ function showSmokeTestResult(output) {
       </div>
     </div>`
   document.body.appendChild(overlay)
-  overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove() })
-  document.getElementById('smokeTestCloseBtn').addEventListener('click', () => overlay.remove())
+  overlay._dismiss = () => { closeModal(overlay); overlay.remove() }
+  openModal(overlay)
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay._dismiss() })
+  document.getElementById('smokeTestCloseBtn').addEventListener('click', overlay._dismiss)
 }
 
 // Pairing: refresh pending list
@@ -9684,7 +9734,7 @@ function openApproveModal(id, channelName, userId) {
   desc.textContent = t('channel.approve.desc', { channel: channelName, requester: userNote })
   document.getElementById('chApproveRequireMention').checked = true
   document.getElementById('chApproveAllowFromAll').checked = false
-  document.getElementById('chApproveModalOverlay').hidden = false
+  openModal(document.getElementById('chApproveModalOverlay'))
 }
 
 async function submitApproveModal() {
@@ -9703,7 +9753,7 @@ async function submitApproveModal() {
       body: JSON.stringify({ requireMention, allowFromAll }),
     })
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || t('common.failed'))
-    document.getElementById('chApproveModalOverlay').hidden = true
+    closeModal(document.getElementById('chApproveModalOverlay'))
     const item = document.querySelector(`[data-req-id="${CSS.escape(String(id))}"]`)
     if (item) item.remove()
     showToast(t('channel.toast.approved'), 'success')
@@ -9733,15 +9783,12 @@ async function denyChannelRequest(id, itemEl) {
 }
 
 ;(function initApproveModal() {
-  function closeApproveModal() { document.getElementById('chApproveModalOverlay').hidden = true }
+  function closeApproveModal() { closeModal(document.getElementById('chApproveModalOverlay')) }
   document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('chApproveModalConfirm').addEventListener('click', submitApproveModal)
     document.getElementById('chApproveModalClose').addEventListener('click', closeApproveModal)
     document.getElementById('chApproveModalCancel').addEventListener('click', closeApproveModal)
     document.getElementById('chApproveModalOverlay').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeApproveModal() })
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !document.getElementById('chApproveModalOverlay').hidden) closeApproveModal()
-    })
   })
 })()
 
@@ -13332,22 +13379,27 @@ function showEnvVarModal(envVars) {
     for (const v of envVars) {
       const row = document.createElement('div')
       row.className = 'env-var-row'
-      row.innerHTML = `<label class="env-var-label">${escapeHtml(v)}</label><input type="password" class="input env-var-input" data-key="${escapeHtml(v)}" placeholder="Ertek...">`
+      row.innerHTML = `<label class="env-var-label">${escapeHtml(v)}<input type="password" class="input env-var-input" data-key="${escapeHtml(v)}" placeholder="Ertek..."></label>`
       fields.appendChild(row)
     }
-    modal.hidden = false
+    modal._dismiss = () => {
+      closeModal(modal)
+      if (_envVarResolve) { _envVarResolve(null); _envVarResolve = null }
+    }
+    openModal(modal)
   })
 }
 
 ;(function wireEnvVarModal() {
   const modal = document.getElementById('envVarModal')
   if (!modal) return
+  modal.addEventListener('click', e => { if (e.target === modal) modal._dismiss?.() })
   document.getElementById('envVarModalClose').addEventListener('click', () => {
-    modal.hidden = true
+    closeModal(modal)
     if (_envVarResolve) { _envVarResolve(null); _envVarResolve = null }
   })
   document.getElementById('envVarSkipBtn').addEventListener('click', () => {
-    modal.hidden = true
+    closeModal(modal)
     if (_envVarResolve) { _envVarResolve(null); _envVarResolve = null }
   })
   document.getElementById('envVarSaveBtn').addEventListener('click', () => {
@@ -13358,7 +13410,7 @@ function showEnvVarModal(envVars) {
       const val = inp.value.trim()
       if (key && val) env[key] = val
     }
-    modal.hidden = true
+    closeModal(modal)
     if (_envVarResolve) { _envVarResolve(env); _envVarResolve = null }
   })
 })()
@@ -17147,21 +17199,22 @@ async function loadChatAgentList() {
       const isSelected = name === chatSelectedAgent ? ' selected' : ''
       const dimmed = info ? '' : ' style="opacity:0.5"'
       const unread = chatIsUnread(name, info)
-      const displayName = owner && name === owner ? owner + ' (te)' : chatDisplayName(name)
-      return `<div class="chat-agent-item${isSelected}${unread ? ' unread' : ''}" data-agent="${escapeHtml(name)}"${dimmed}>
-        <div class="chat-agent-avatar">${chatAvatarHtml(name, 40)}</div>
-        <div class="chat-agent-info">
-          <div class="chat-agent-name">${escapeHtml(displayName)}${unread ? '<span class="chat-unread-dot"></span>' : ''}</div>
-          <div class="chat-agent-preview ${unread ? 'unread-preview' : ''}">${escapeHtml(preview)}</div>
-        </div>
-        <div class="chat-agent-time">${when}</div>
-      </div>`
+      const displayName = owner && name === owner ? owner + ` (${t('messages.you')})` : chatDisplayName(name)
+      return `<button type="button" class="chat-agent-item${isSelected}${unread ? ' unread' : ''}" data-agent="${escapeHtml(name)}" aria-pressed="${!!isSelected}"${dimmed}>
+        <span class="chat-agent-avatar">${chatAvatarHtml(name, 40)}</span>
+        <span class="chat-agent-info">
+          <span class="chat-agent-name">${escapeHtml(displayName)}${unread ? '<span class="chat-unread-dot"></span>' : ''}</span>
+          <span class="chat-agent-preview ${unread ? 'unread-preview' : ''}">${escapeHtml(preview)}</span>
+        </span>
+        <span class="chat-agent-time">${when}</span>
+      </button>`
     }).join('')
 
     sidebar.querySelectorAll('.chat-agent-item').forEach(el => {
       el.addEventListener('click', () => {
-        sidebar.querySelectorAll('.chat-agent-item').forEach(x => x.classList.remove('selected'))
+        sidebar.querySelectorAll('.chat-agent-item').forEach(x => { x.classList.remove('selected'); x.setAttribute('aria-pressed', 'false') })
         el.classList.add('selected')
+        el.setAttribute('aria-pressed', 'true')
         chatSelectedAgent = el.dataset.agent
         loadChatThread(chatSelectedAgent)
       })
@@ -17174,7 +17227,7 @@ async function loadChatAgentList() {
       const el = sidebar.querySelector(`.chat-agent-item[data-agent="${CSS.escape(chatSelectedAgent)}"]`)
       if (el) el.click()
       else loadChatThread(chatSelectedAgent)
-    } else if (!chatSelectedAgent) {
+    } else if (!chatSelectedAgent && window.matchMedia('(min-width: 641px)').matches) {
       const first = sidebar.querySelector('.chat-agent-item')
       if (first) first.click()
     }
@@ -17194,6 +17247,7 @@ const CHAT_LOAD_MORE = 20
 async function loadChatThread(agentName) {
   const panel = document.getElementById('chatThreadPanel')
   if (!panel) return
+  panel.closest('.chat-layout')?.classList.add('thread-open')
 
   stopChatLiveUpdates()
   chatThreadState.agent = agentName
@@ -17204,25 +17258,31 @@ async function loadChatThread(agentName) {
   chatThreadState.liveRows.clear()
 
   const owner = chatOwnerName()
-  const threadDisplayName = owner && agentName === owner ? owner + ' (te)' : chatDisplayName(agentName)
+  const threadDisplayName = owner && agentName === owner ? owner + ` (${t('messages.you')})` : chatDisplayName(agentName)
 
   panel.innerHTML = `
     <div class="chat-thread-header">
+      <button type="button" class="btn-secondary btn-compact chat-back-btn" id="chatBackBtn">${t('messages.back')}</button>
       ${chatAvatarHtml(agentName, 32)}
       <span class="chat-thread-title">${escapeHtml(threadDisplayName)}</span>
-      <button class="btn-secondary btn-compact" style="margin-left:auto" onclick="loadChatThread(${jsArg(agentName)})">
+      <button class="btn-secondary btn-compact" style="margin-left:auto" aria-label="${escapeHtml(t('common.btn.refresh'))}" onclick="loadChatThread(${jsArg(agentName)})">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
       </button>
     </div>
     <div class="chat-bubbles" id="chatBubbles"><div class="chat-loading-indicator" id="chatLoadingTop" style="display:none;text-align:center;padding:8px;font-size:11px;color:var(--text-muted)">${t('messages.loading')}</div></div>
     <div class="chat-compose">
       <div class="chat-compose-row">
+        <label class="sr-only" for="chatComposeText">${t('messages.compose')}</label>
         <textarea id="chatComposeText" class="chat-compose-input" rows="2" placeholder="${t('messages.placeholder', { agent: escapeHtml(chatDisplayName(agentName)) })}"></textarea>
         <button class="btn-primary btn-compact chat-send-btn" id="chatSendBtn">${t('messages.send_btn')}</button>
       </div>
     </div>
   `
 
+  document.getElementById('chatBackBtn')?.addEventListener('click', () => {
+    panel.closest('.chat-layout')?.classList.remove('thread-open')
+    document.querySelector('.chat-agent-item.selected')?.focus()
+  })
   document.getElementById('chatSendBtn')?.addEventListener('click', () => sendChatMessage(agentName))
   document.getElementById('chatComposeText')?.addEventListener('keydown', e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChatMessage(agentName) }
@@ -19028,8 +19088,7 @@ function dismissOnboarding() {
   onboardingDismissedOnServer = true
   saveOnboardingDismissed(true)
   const overlay = document.getElementById('onboardingOverlay')
-  if (overlay) { overlay.classList.remove('active'); overlay.hidden = true }
-  document.body.style.overflow = ''
+  if (overlay) closeModal(overlay)
   showSetupResumeBanner()
 }
 // The owner reopens the wizard (the auth banner, the setup-resume banner): both records are cleared.
@@ -19197,7 +19256,7 @@ function renderOnboarding(s, auth) {
   if (s.agentId) onboardingAgentId = s.agentId
   applyOnboardingProviderTab()
   const base = onboardingCurrentStep(s)
-  if (base === 0) { overlay.classList.remove('active'); overlay.hidden = true; document.body.style.overflow = ''; return }
+  if (base === 0) { closeModal(overlay); return }
   const loginStep = onboardingNeedsLogin(auth)
   syncOnboardingLang(s, loginStep)
   // DOCKERUX1118: a language chosen before the login is the install's now that the owner is signed in.
@@ -23017,7 +23076,7 @@ function openAddProviderModal(container, editProvider = null) {
 
   const overlay = document.createElement('div')
   overlay.id = 'addProviderModal'
-  overlay.className = 'modal-overlay active'
+  overlay.className = 'modal-overlay'
   overlay.innerHTML = `
     <div class="modal" style="max-width:480px">
       <div class="modal-header">
@@ -23062,9 +23121,12 @@ function openAddProviderModal(container, editProvider = null) {
     </div>`
   document.body.appendChild(overlay)
 
-  const closeModal = () => overlay.remove()
-  overlay.querySelector('#addProviderModalClose').addEventListener('click', closeModal)
-  overlay.querySelector('#addProviderCancelBtn').addEventListener('click', closeModal)
+  const closeProvider = () => { closeModal(overlay); overlay.remove() }
+  overlay._dismiss = closeProvider
+  overlay.querySelector('#addProviderModalClose').addEventListener('click', closeProvider)
+  overlay.querySelector('#addProviderCancelBtn').addEventListener('click', closeProvider)
+  overlay.addEventListener('click', e => { if (e.target === overlay) closeProvider() })
+  openModal(overlay)
 
   overlay.querySelector('#cpAuthHeader').addEventListener('change', (e) => {
     const vkGroup = overlay.querySelector('#cpVaultKeyGroup')
@@ -23095,7 +23157,7 @@ function openAddProviderModal(container, editProvider = null) {
         showToast(err.error || t('providers.toast.save_error'), 'error')
         return
       }
-      overlay.remove()
+      closeProvider()
       renderProvidersContent(container)
       loadAvailableModels()
     } catch { showToast(t('providers.toast.save_error'), 'error') }
@@ -23328,7 +23390,7 @@ function confirmDialog({ title, message, okLabel, danger = false, content = null
     // Where the focus was (the button that asked, usually), so it goes back there afterwards.
     const previous = document.activeElement
     const overlay = document.createElement('div')
-    overlay.className = 'modal-overlay active'
+    overlay.className = 'modal-overlay'
     overlay.setAttribute('role', 'dialog')
     overlay.setAttribute('aria-modal', 'true')
 
@@ -23369,6 +23431,7 @@ function confirmDialog({ title, message, okLabel, danger = false, content = null
 
     const finish = (answer) => {
       document.removeEventListener('keydown', onKey)
+      closeModal(overlay)
       overlay.remove()
       if (previous && previous.isConnected && typeof previous.focus === 'function') previous.focus()
       resolve(answer)
@@ -23396,6 +23459,8 @@ function confirmDialog({ title, message, okLabel, danger = false, content = null
     okBtn.addEventListener('click', () => finish(true))
 
     document.body.appendChild(overlay)
+    overlay._dismiss = () => finish(false)
+    openModal(overlay)
     cancelBtn.focus()
   })
 }
@@ -24565,10 +24630,11 @@ function renderTuModelDist(data) {
   ctx.clearRect(0, 0, size, size)
 
   const total = data.reduce((s, d) => s + (d.count || 0), 0)
+  const chartBackground = getComputedStyle(document.documentElement).getPropertyValue('--bg-card').trim() || '#ffffff'
   const cx = size / 2, cy = size / 2, r = size / 2 - 8
   let startAngle = -Math.PI / 2
   for (let i = 0; i < data.length; i++) {
-    const frac = (data[i].count || 0) / total
+    const frac = total > 0 ? (data[i].count || 0) / total : 0
     const endAngle = startAngle + frac * Math.PI * 2
     ctx.beginPath()
     ctx.moveTo(cx, cy)
@@ -24577,7 +24643,7 @@ function renderTuModelDist(data) {
     ctx.fillStyle = tuGetModelColor(i)
     ctx.fill()
     // Thin separator
-    ctx.strokeStyle = 'var(--bg-primary, #0f172a)'
+    ctx.strokeStyle = chartBackground
     ctx.lineWidth = 1.5
     ctx.stroke()
     startAngle = endAngle
@@ -24586,7 +24652,7 @@ function renderTuModelDist(data) {
   // Center hole (donut effect)
   ctx.beginPath()
   ctx.arc(cx, cy, r * 0.5, 0, Math.PI * 2)
-  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--bg-elevated') || '#1e293b'
+  ctx.fillStyle = chartBackground
   ctx.fill()
 
   // Legend + table
@@ -27391,7 +27457,7 @@ function gromzoScheduleStatusRefresh(isConnected, reload, setT) {
     const { rangeStart, rangeEnd } = periodWindow()
     const totalMs = rangeEnd - rangeStart
     const nowMs = Date.now()
-    const todayPct = Math.max(0, Math.min(100, (nowMs - rangeStart) / totalMs * 100))
+    const todayPct = (nowMs - rangeStart) / totalMs * 100
 
     // Filter: cards that have a due_date
     let cards = (Array.isArray(kanbanCards) ? kanbanCards : []).filter(c => c.due_date)
@@ -27419,7 +27485,7 @@ function gromzoScheduleStatusRefresh(isConnected, reload, setT) {
     // --- Outer layout ---
     const wrap = document.createElement('div')
     wrap.className = 'gantt-wrap'
-    wrap.style.cssText = 'display:flex;flex-direction:column;overflow:hidden;'
+    wrap.style.cssText = 'display:flex;flex-direction:column;min-width:720px;'
 
     // --- Header row: left label + tick strip ---
     const headerRow = document.createElement('div')
@@ -27450,7 +27516,6 @@ function gromzoScheduleStatusRefresh(isConnected, reload, setT) {
 
     // --- Body rows ---
     const body = document.createElement('div')
-    body.style.cssText = 'overflow-y:auto;max-height:70vh;'
 
     for (const [project, projCards] of grouped) {
       // Group header
@@ -27483,8 +27548,9 @@ function gromzoScheduleStatusRefresh(isConnected, reload, setT) {
         const row = document.createElement('div')
         row.style.cssText = 'display:flex;align-items:center;border-bottom:1px solid var(--border);min-height:32px;'
 
-        const rowLabel = document.createElement('div')
-        rowLabel.style.cssText = 'width:220px;min-width:220px;font-size:12px;color:var(--fg);padding:4px 8px;border-right:1px solid var(--border);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:pointer;'
+        const rowLabel = document.createElement('button')
+        rowLabel.type = 'button'
+        rowLabel.style.cssText = 'width:220px;min-width:220px;font:inherit;font-size:12px;text-align:left;background:transparent;border:0;color:var(--fg);padding:4px 8px;border-right:1px solid var(--border);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:pointer;'
         rowLabel.title = card.title
         // Show the running display number (#N, card.seq) like the board, not the hex id.
         const seqLabel = card.seq != null ? `#${card.seq}` : `#${card.id}`
@@ -27501,27 +27567,28 @@ function gromzoScheduleStatusRefresh(isConnected, reload, setT) {
           rowTrack.appendChild(tl)
         }
 
-        const bar = document.createElement('div')
+        const bar = document.createElement('button')
+        bar.type = 'button'
         bar.style.cssText = [
           `position:absolute`,
           `left:${leftPct.toFixed(2)}%`,
           `width:${widthPct.toFixed(2)}%`,
           `top:5px`,
           `bottom:5px`,
-          `background:${col.bg}`,
+          `background:color-mix(in srgb, ${col.bg} 18%, var(--bg-card))`,
           `border:1px solid ${col.border}`,
           `border-radius:4px`,
           `overflow:hidden`,
           `white-space:nowrap`,
           `font-size:11px`,
-          `color:#fff`,
+          `color:var(--text)`,
           `display:flex`,
           `align-items:center`,
           `padding:0 6px`,
           `box-sizing:border-box`,
           `cursor:pointer`,
           `z-index:2`,
-          isOverdue ? 'background-image:repeating-linear-gradient(45deg,rgba(0,0,0,.12) 0px,rgba(0,0,0,.12) 4px,transparent 4px,transparent 8px)' : '',
+          isOverdue ? 'outline:1px solid var(--danger);outline-offset:-1px' : '',
         ].filter(Boolean).join(';')
         bar.title = `${seqLabel} ${card.title}\n${fmtDateShort(new Date(barStartMs))} - ${fmtDateShort(new Date(barEndMs))}`
         bar.textContent = `${seqLabel} ${card.title}`
