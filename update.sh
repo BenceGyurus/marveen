@@ -2514,9 +2514,32 @@ _finish() { _write "$1" "$2" "$3" "$4"; _notify "$1" "$4"; exit "$3"; }
 # ran out and a good build was rolled back. The attempt bound keeps the loop
 # finite when sleep returns at once; the time bound does so when every curl
 # hangs for its full 3 s.
-_health() { local i=0 deadline=$(( SECONDS + 120 )); while [ "$i" -lt 120 ] && [ "$SECONDS" -lt "$deadline" ]; do
-  curl -fsS -m 3 -o /dev/null "http://127.0.0.1:${PORT}/" 2>/dev/null && return 0
-  sleep 1; i=$(( i + 1 )); done; return 1; }
+_health() {
+  local host='' line i=0 deadline=$(( SECONDS + 120 ))
+  if [ -r "$INSTALL_DIR/.env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ "$line" =~ ^[[:space:]]*WEB_HOST[[:space:]]*=(.*)$ ]] || continue
+      host="${BASH_REMATCH[1]}"
+      host="${host#"${host%%[![:space:]]*}"}"
+      host="${host%"${host##*[![:space:]]}"}"
+      case "$host" in
+        \"*\") host="${host:1:${#host}-2}" ;;
+        \'*\') host="${host:1:${#host}-2}" ;;
+      esac
+    done < "$INSTALL_DIR/.env"
+  fi
+  case "$host" in
+    ''|0.0.0.0) host=127.0.0.1 ;;
+    ::) host=::1 ;;
+  esac
+  [[ "$host" =~ ^[[:alnum:]_.:%-]+$ ]] || return 1
+  [[ "$host" == *:* ]] && host="[$host]"
+  while [ "$i" -lt 120 ] && [ "$SECONDS" -lt "$deadline" ]; do
+    curl -fsS --noproxy '*' -m 3 -o /dev/null "http://${host}:${PORT}/" 2>/dev/null && return 0
+    sleep 1; i=$(( i + 1 ))
+  done
+  return 1
+}
 _restart() { "$INSTALL_DIR/scripts/stop.sh"; "$INSTALL_DIR/scripts/start.sh"; }
 
 # ZAKARFELUGY921: THE PORT ANSWERING IS NOT PROOF THAT THE SERVICES ARE UNDER

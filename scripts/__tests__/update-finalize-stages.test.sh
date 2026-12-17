@@ -54,6 +54,7 @@ if [ -n "${CURL_COUNT:-}" ]; then
   [ "$n" -le "${LATE_UP:-0}" ] && exit 7
 fi
 [ "${HEALTH_DOWN:-0}" = "1" ] && exit 7
+[ -n "${HEALTH_URL:-}" ] && [ "${@: -1}" != "$HEALTH_URL" ] && exit 7
 exit 0
 CU
 printf '#!/usr/bin/env bash\nexit 0\n' > "$F/bin/sleep"     # keep the failing health poll fast
@@ -177,6 +178,17 @@ check "6 the new finalizer is in place (the inode changed, no temp file left)" \
   "$([ "$ino0" != "$ino1" ] && grep -q 'Detached update finalizer' "$I6/store/update-finalize.sh" && [ -z "$(ls "$I6/store" | grep '\.tmp$')" ] && echo 0 || echo 1)" "inode $ino0 -> $ino1"
 check "6 the finalizer that was running kept its own text" \
   "$([ "$(cat "$SANDBOX/run6.out")" = "$(printf 'six-old-1\nsix-old-2')" ] && echo 0 || echo 1)" "$(cat "$SANDBOX/run6.out")"
+for binding in '192.168.100.19|192.168.100.19' '0.0.0.0|127.0.0.1' '::|[::1]' '::1|[::1]'; do
+  host="${binding%%|*}"
+  target="${binding#*|}"
+  printf 'MAIN_AGENT_ID=teszt\n WEB_HOST = "%s"\n' "$host" > "$F/.env"
+  rm -f "$F/store/res.json"
+  out="$(fin_run HEALTH_URL="http://${target}:3420/")"
+  got="$(stages <<<"$out")"
+  check "binding $host: success without rollback" \
+    "$([ "$got" = "restart unit-drift health write-verdict" ] && grep -q '"status":"success"' "$F/store/res.json" && echo 0 || echo 1)" \
+    "got: $got"
+done
 
 echo
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS FAILED of $N" >&2; exit 1; fi
