@@ -13,6 +13,8 @@ vi.mock('node:child_process', async (orig) => {
 
 vi.mock('../platform.js', () => ({
   resolveFromPath: (name: string) => `/usr/local/bin/${name}`,
+  makeLazyBinResolver: (name: string) => () => `/usr/local/bin/${name}`,
+  tryResolveFromPath: () => null,
 }))
 
 vi.mock('../logger.js', () => ({

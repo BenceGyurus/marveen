@@ -970,8 +970,10 @@ const NAV_I18N = {
 function renderNav() {
   document.querySelectorAll('.sb-link[data-page] .sb-label').forEach((span) => {
     const page = span.closest('[data-page]')?.dataset?.page
-    span.closest('[data-page]').setAttribute('href', '#' + page)
-    if (page && NAV_I18N[page]) span.textContent = t(NAV_I18N[page])
+    if (page && Object.hasOwn(NAV_I18N, page)) {
+      span.closest('[data-page]').setAttribute('href', safeHref('#' + page, { relative: true }))
+      span.textContent = t(NAV_I18N[page])
+    }
   })
 }
 
@@ -17470,7 +17472,7 @@ async function applyChatSnapshot(agent, msgs) {
     const previous = rows.get(row.id)
     if (previous && previous.status === row.status && previous.content === row.content
       && previous.result === row.result && previous.completed_at === row.completed_at) continue
-    const nodes = [...container.querySelectorAll(`[data-msg-id="${row.id}"]`)]
+    const nodes = [...container.querySelectorAll(`[data-msg-id="${CSS.escape(String(row.id))}"]`)]
     const html = chatWithReplies([row]).map(buildBubbleHtml).join('')
     if (nodes.length) {
       nodes[0].insertAdjacentHTML('beforebegin', html)
@@ -23438,6 +23440,7 @@ function confirmDialog({ title, message, okLabel, danger = false, content = null
     const focusables = () => [...modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
       .filter((el) => !el.disabled && el.offsetParent !== null)
     const onKey = (e) => {
+      if (e.defaultPrevented || topModalOverlay() !== overlay) return
       if (e.key === 'Escape') { finish(false); return }
       if (e.key !== 'Tab') return
       const items = focusables()

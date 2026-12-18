@@ -442,7 +442,7 @@ describe('the PreCompact agent-hook prompt of a new agent on an English install'
     const strip = (j: string) => JSON.stringify(JSON.parse(j, (k, v) => (k === 'prompt' ? '<p>' : v)))
     expect(strip(out)).toBe(strip(raw))
     expect(commandLines(enPrompt)).toEqual(commandLines(huPrompt, PRECOMPACT_TRANSLATED))
-    expect(commandLines(enPrompt).length).toBeGreaterThanOrEqual(7)
+    expect(commandLines(enPrompt)).toHaveLength(3)
     const p = stripProtocol(enPrompt)
     expect(p.split('\n').filter((l) => HU_ACCENT.test(l))).toEqual([])
     expect(p.match(HU_WORDS)).toBeNull()
@@ -458,7 +458,7 @@ describe('the PreCompact agent-hook prompt of a new agent on an English install'
       sc.ensureAgentHooks(agent, scopes)
       const written = preCompactPrompt(readFileSync(join(tmpRoot, 'agents', agent, '.claude', 'settings.json'), 'utf-8'))
       if (lang === 'en') expect(written.startsWith('The context is about to be compacted.')).toBe(true)
-      else expect(written.startsWith('A kontextus hamarosan tömörítődik.')).toBe(true)
+      else expect(written.startsWith('Tömörítés előtt mentsd')).toBe(true)
       expect(written).not.toContain('{{PROJECT_ROOT}}')
     }
   })
@@ -506,7 +506,7 @@ describe('the retired path of the English text (EGM review Major 2): per languag
       sc.ensureAgentHooks(agent, scopes)
       const written = preCompactPrompt(readFileSync(settings, 'utf-8'))
       if (lang === 'en') expect(written).toBe(oldHu)
-      else expect(written.startsWith('A kontextus hamarosan tömörítődik.') && written !== oldHu).toBe(true)
+      else expect(written.startsWith('Tömörítés előtt mentsd') && written !== oldHu).toBe(true)
     }
   })
 })
@@ -518,12 +518,12 @@ const HU_SOURCE_HASHES: Record<string, string> = {
   'api-helper': '8a10c6a3c36cd469',
   'autonomy': 'ee061d943cb5e6bf',
   'background-checkpoint': '04505f8789507f70',
-  'evidence': '7c2b382610a519b6',
+  'evidence': '4a5be770bb94c8bc',
   'fleet-auth': '93c48bc9916ec0da',
   'fleet-roster': '4849b0f0ec0dab70',
   'skill-section': 'ccb3df74b18e6c8f',
   'claude-md-prompt': '9a5f050b7135f72e',
-  'precompact-prompt': 'ba0d64daf27b1316',
+  'precompact-prompt': 'b5c623c61289ae45',
   'mcp-list-channel': 'a7ccf3ed2f0ca342',
   'mcp-list-channel-short': 'c1583023a1e8fec1',
   'memory-search-label': '35ce98c93381e101',

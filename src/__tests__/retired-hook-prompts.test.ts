@@ -21,6 +21,7 @@ const CURRENT = agentPrompt(TPL.hooks, 'PreCompact') as string
 const PRE_SWITCH = RETIRED.PreCompact[0]!
 const PRE_PRC = RETIRED.PreCompact[1]!
 const REVIEW_ERA = RETIRED.PreCompact[2]!
+const BEFORE_SHORT_PROMPT = RETIRED.PreCompact.at(-1)!
 const QUARANTINE_OLD = 'A gazda jóváhagyásáig karanténban vár; ha a név már él, cserejavaslat lesz, és jóváhagyáskor a régi változat mentésre kerül.'
 const QUARANTINE_NEW = 'Hogy azonnal élesedik (a scan és az audit akkor is lefut), vagy a gazda jóváhagyásáig karanténban vár, azt a SKILL_QUARANTINE kapcsoló dönti el, a válasz live mezője megmondja; ha a név már él, cserejavaslat lesz, és élesedéskor a régi változat mentésre kerül.'
 const fixture = (f: string) => readFileSync(join(PROJECT_ROOT, 'src', '__tests__', 'fixtures', f), 'utf-8')
@@ -98,11 +99,11 @@ describe('the shipped retired list', () => {
   })
 
   // SKILLAPPROVALOFF1101: the quarantine became a switch, so the prompt no longer says every proposal waits.
-  it('its newest entry is the prompt before SKILL_QUARANTINE: the same text but the one quarantine sentence', () => {
+  it('preserves the prompt before SKILL_QUARANTINE and the full prompt that replaced it', () => {
     expect(PRE_SWITCH).toContain(QUARANTINE_OLD)
     expect(CURRENT).not.toContain(QUARANTINE_OLD)
-    expect(CURRENT).toContain(QUARANTINE_NEW)
-    expect(PRE_SWITCH.replace(QUARANTINE_OLD, QUARANTINE_NEW)).toBe(CURRENT)
+    expect(BEFORE_SHORT_PROMPT).toContain(QUARANTINE_NEW)
+    expect(PRE_SWITCH.replace(QUARANTINE_OLD, QUARANTINE_NEW)).toBe(BEFORE_SHORT_PROMPT)
     // and the PR-C line pass of the entry before it gives exactly the prompt before the switch
     expect(afterHelperPass(PRE_PRC)).toBe(PRE_SWITCH)
   })

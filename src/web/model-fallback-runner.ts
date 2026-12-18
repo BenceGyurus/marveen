@@ -162,7 +162,8 @@ async function restartFor(name: string): Promise<void> {
     // 'continue' (fresh: false) re-spawns with --continue so the conversation
     // survives the model swap.
     // RESTARTWAKE927: the demotion restarts a pane whose work stopped at the quota wall.
-    await restartAgentProcess(name, { fresh: false, wake: { reason: 'model-fallback' } })
+    const res = await restartAgentProcess(name, { fresh: false, wake: { reason: 'model-fallback' } })
+    if (!res.ok) throw new Error(res.error ?? 'agent restart failed')
   }
 }
 

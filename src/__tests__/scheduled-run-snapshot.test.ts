@@ -242,9 +242,11 @@ describe('the integrity check the reference wrapper tells the agent to run', () 
     const wrapper = wrapScheduledTaskByReference('scheduled-task:reggeli-napindito', snap.filePath, snap.sha256, snap.chars)
     const cmd = wrapper.split('\n').find(l => l.startsWith('python3 -c '))!
     expect(cmd).toContain(snap.filePath)
-    const out = execFileSync('bash', ['-c', cmd], { encoding: 'utf-8' }).trim()
-    expect(out).toBe(`${snap.chars} ${snap.sha256}`)
+    const out = execFileSync('bash', ['-c', cmd], { encoding: 'utf-8' })
+    expect(out).toBe(body)
     expect(wrapper).toContain(`body-chars="${snap.chars}"`)
+    writeFileSync(snap.filePath, readFileSync(snap.filePath, 'utf8').replace('sor', 'más'))
+    expect(() => execFileSync('bash', ['-c', cmd], { encoding: 'utf-8', stdio: 'pipe' })).toThrow()
   })
 
   it('a path with shell metacharacters is not put into the command', () => {

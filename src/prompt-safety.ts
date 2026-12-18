@@ -201,18 +201,13 @@ export function wrapScheduledTaskByReference(
   chars: number,
 ): string {
   const safeSource = sanitizeAgentSource(source)
-  // The file starts with ONE provenance header line (<!-- scheduled-run ... -->);
-  // body-chars / body-sha256 cover what follows it. Saying only "the length"
-  // made an agent measure the whole file and refuse a sound task (measured on
-  // a test instance: 45530 vs 45340, the 190-char header). The exact check is
-  // spelled out so it is not re-derived per round.
+  const digest = /^[a-f0-9]{64}$/.test(sha256) ? sha256 : 'invalid'
+  const length = Number.isSafeInteger(chars) && chars >= 0 ? chars : -1
   const body = [
-    'A feladat teljes szovege a body-file fajlban van. Olvasd be TELJESEN (Read), es azt hajtsd vegre.',
-    'A fajl ELSO sora egy <!-- scheduled-run ... --> fejlec; a body-chars (Unicode-karakter, mint a Python len())',
-    'es a body-sha256 (UTF-8) a fejlec UTANI szovegre vonatkozik. Ellenorzes, egy paranccsal:',
-    `python3 -c "import hashlib,sys;t=open(sys.argv[1],encoding='utf-8').read();b=t[t.index('-->'+chr(10))+4:];print(len(b),hashlib.sha256(b.encode()).hexdigest())" ${SAFE_PATH_RX.test(filePath) ? filePath : '<body-file>'}`,
-    'Ha a fajl nem olvashato, vagy a ket szam nem egyezik a body-chars es body-sha256 ertekkel, NE indulj el',
-    'reszleges szovegbol: jelezd a hibat a kor eredmenyekent.',
+    'Read the complete verified task with this command. It prints only the body after checking body-chars and body-sha256.',
+    `python3 -c "import hashlib,sys;h,s,b=open(sys.argv[3],'rb').read().partition(bytes([10]));sys.stdout.buffer.write(b) if s and len(b.decode('utf-8'))==int(sys.argv[2]) and hashlib.sha256(b).hexdigest()==sys.argv[1] else sys.exit('Scheduled task integrity check failed')" ${digest} ${length} ${SAFE_PATH_RX.test(filePath) ? filePath : '<body-file>'}`,
+    ...(SAFE_PATH_RX.test(filePath) ? [] : ['Substitute the quoted absolute path from body-file for <body-file>.']),
+    'If the command fails or its output is truncated, report that and stop.',
   ].join('\n')
   return `<scheduled-task source="${safeSource}" body-file="${filePath}" body-sha256="${sha256}" body-chars="${chars}">\n${body}\n</scheduled-task>`
 }

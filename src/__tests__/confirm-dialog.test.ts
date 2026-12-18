@@ -76,7 +76,10 @@ type DialogOpts = { title: string; message: string; okLabel: string; danger?: bo
 function open(opts: DialogOpts) {
   const dom = makeDom()
   const t = (k: string) => k
-  const confirmDialog = new Function('document', 't', `${FN}\nreturn confirmDialog`)(dom.document, t) as (o: DialogOpts) => Promise<boolean>
+  let visible: FakeEl | null = null
+  const confirmDialog = new Function('document', 't', 'openModal', 'closeModal', 'topModalOverlay', `${FN}\nreturn confirmDialog`)(
+    dom.document, t, (el: FakeEl) => { visible = el }, () => { visible = null }, () => visible,
+  ) as (o: DialogOpts) => Promise<boolean>
   const answer = confirmDialog(opts)
   const overlay = dom.body[0]
   const byText = (txt: string) => dom.find((e) => e.tag === 'button' && e.textContent === txt)!
