@@ -323,10 +323,17 @@ export function startWebServer(port = 3420): http.Server {
     try {
       const routeCtx: RouteContext = { req, res, path, method, url, fedPeer: fedPeerForCtx, auth: ctxAuth }
 
-      if (await tryHandleAgentPackages(routeCtx)) return
-
       if (path.startsWith('/api/')) {
         switch (extractApiPrefix(path)) {
+          case 'auth':
+            if (await tryHandleAuth(routeCtx)) return
+            break
+          case 'operator-access':
+            if (await tryHandleOperatorAccess(routeCtx)) return
+            break
+          case 'operator':
+            if (await tryHandleOperator(routeCtx, WEB_DIR)) return
+            break
           case 'colleague':
             if (await tryHandleColleague(routeCtx, WEB_DIR)) return
             break
@@ -345,19 +352,8 @@ export function startWebServer(port = 3420): http.Server {
           case 'slack':
             if (await tryHandleSlackAppScopes(routeCtx)) return
             break
-          case 'agent-packages':
-            break
           case 'gromzo-relay':
             if (await tryHandleGromzoRelay(routeCtx)) return
-            break
-          case 'auth':
-            if (await tryHandleAuth(routeCtx)) return
-            break
-          case 'operator-access':
-            if (await tryHandleOperatorAccess(routeCtx)) return
-            break
-          case 'operator':
-            if (await tryHandleOperator(routeCtx, WEB_DIR)) return
             break
           case 'support-access':
             if (await tryHandleSupportAccess(routeCtx)) return
@@ -431,7 +427,9 @@ export function startWebServer(port = 3420): http.Server {
           case 'skills':
             if (await tryHandleSkills(routeCtx)) return
             break
+          case 'agent-packages':
           case 'agents':
+            if (await tryHandleAgentPackages(routeCtx)) return
             if (await tryHandleAgentsSkills(routeCtx)) return
             if (await tryHandleAgentTerminal(routeCtx)) return
             if (await tryHandleAgentConversation(routeCtx)) return

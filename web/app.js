@@ -811,7 +811,7 @@ function switchPage(pageId) {
   if (pageId !== 'agents' && pageId !== 'overview') stopAgentsBusyPoll()
   // Kanban auto-refresh: start on enter, stop on leave.
   if (pageId !== 'kanban') stopKanbanRefresh()
-  if (pageId !== 'messages') stopChatLiveUpdates()
+  if (pageId !== 'messages' && typeof stopChatLiveUpdates === 'function') stopChatLiveUpdates()
   if (pageId === 'overview') { loadOverview(); startAgentsBusyPoll() }
   if (pageId === 'projects') loadProjects()
   if (pageId === 'kanban') { if (typeof _initGanttViewSwitcher === 'function') _initGanttViewSwitcher(); loadKanban(); startKanbanRefresh() }
