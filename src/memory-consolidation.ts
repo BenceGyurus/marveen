@@ -76,6 +76,11 @@ let runningConsolidation = false
 let lastAttemptMs = 0
 let lastRunSnapshot: ConsolidationStatus['lastRun'] = null
 
+function settingString(key: string): string {
+  const val = getEffectiveSettingValue(key)
+  return val == null ? '' : String(val).trim()
+}
+
 function parseBooleanSetting(raw: string): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase())
 }
@@ -94,7 +99,7 @@ function readSecretKeys(env: NodeJS.ProcessEnv = process.env): { geminiKey: stri
 }
 
 function getConfiguredProvider(): ConsolidationConfiguredProvider {
-  const raw = (getEffectiveSettingValue('MEMORY_CONSOLIDATION_PROVIDER') ?? '').trim().toLowerCase()
+  const raw = settingString('MEMORY_CONSOLIDATION_PROVIDER').toLowerCase()
   if (raw === 'gemini' || raw === 'anthropic' || raw === 'ollama') return raw
   return 'auto'
 }
@@ -105,9 +110,9 @@ export function resolveConsolidationProvider(opts?: {
   env?: NodeJS.ProcessEnv
 }): ResolvedConsolidationProvider | null {
   const configured = opts?.provider ?? getConfiguredProvider()
-  const explicitModel = (opts?.model ?? getEffectiveSettingValue('MEMORY_CONSOLIDATION_MODEL') ?? '').trim()
+  const explicitModel = (opts?.model ?? settingString('MEMORY_CONSOLIDATION_MODEL')).trim()
   const { geminiKey, anthropicKey } = readSecretKeys(opts?.env)
-  const ollamaUrl = (getEffectiveSettingValue('OLLAMA_URL') ?? opts?.env?.OLLAMA_URL ?? DEFAULT_OLLAMA_URL).trim() || DEFAULT_OLLAMA_URL
+  const ollamaUrl = settingString('OLLAMA_URL') || (opts?.env?.OLLAMA_URL ?? '').trim() || DEFAULT_OLLAMA_URL
 
   if (configured === 'gemini') {
     if (!geminiKey) return null
@@ -318,11 +323,11 @@ async function callConsolidationModel(
 }
 
 export function getMemoryConsolidationStatus(agentId?: string): ConsolidationStatus {
-  const enabled = parseBooleanSetting(getEffectiveSettingValue('MEMORY_CONSOLIDATION_ENABLED') ?? '')
+  const enabled = parseBooleanSetting(settingString('MEMORY_CONSOLIDATION_ENABLED'))
   const configuredProvider = getConfiguredProvider()
   const resolved = resolveConsolidationProvider({ provider: configuredProvider })
-  const intervalMinutes = parseIntSetting(getEffectiveSettingValue('MEMORY_CONSOLIDATION_INTERVAL_MINUTES') ?? '', 30, 5, 1440)
-  const minBatch = parseIntSetting(getEffectiveSettingValue('MEMORY_CONSOLIDATION_MIN_BATCH') ?? '', 3, 2, 20)
+  const intervalMinutes = parseIntSetting(settingString('MEMORY_CONSOLIDATION_INTERVAL_MINUTES'), 30, 5, 1440)
+  const minBatch = parseIntSetting(settingString('MEMORY_CONSOLIDATION_MIN_BATCH'), 3, 2, 20)
   return {
     enabled,
     configuredProvider,
@@ -361,7 +366,7 @@ export async function runMemoryConsolidationOnce(opts: {
     return { status: 'skipped', reason: 'no_provider_configured', pendingCount, results: [] }
   }
 
-  const defaultMinBatch = parseIntSetting(getEffectiveSettingValue('MEMORY_CONSOLIDATION_MIN_BATCH') ?? '', 3, 2, 20)
+  const defaultMinBatch = parseIntSetting(settingString('MEMORY_CONSOLIDATION_MIN_BATCH'), 3, 2, 20)
   const minBatch = Math.max(2, Math.min(opts.minBatch ?? defaultMinBatch, MAX_BATCH_HARD_CAP))
   const maxBatch = Math.max(minBatch, Math.min(opts.maxBatch ?? MAX_BATCH_HARD_CAP, MAX_BATCH_HARD_CAP))
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch
@@ -474,9 +479,9 @@ export async function runMemoryConsolidationOnce(opts: {
 
 export function scheduleMemoryConsolidation(): () => void {
   const timer = setInterval(() => {
-    const enabled = parseBooleanSetting(getEffectiveSettingValue('MEMORY_CONSOLIDATION_ENABLED') ?? '')
+    const enabled = parseBooleanSetting(settingString('MEMORY_CONSOLIDATION_ENABLED'))
     if (!enabled || runningConsolidation) return
-    const intervalMinutes = parseIntSetting(getEffectiveSettingValue('MEMORY_CONSOLIDATION_INTERVAL_MINUTES') ?? '', 30, 5, 1440)
+    const intervalMinutes = parseIntSetting(settingString('MEMORY_CONSOLIDATION_INTERVAL_MINUTES'), 30, 5, 1440)
     if (Date.now() - lastAttemptMs < intervalMinutes * 60_000) return
     runMemoryConsolidationOnce().catch((err) => {
       logger.warn({ err }, 'Scheduled memory consolidation error')
