@@ -184,11 +184,11 @@ async function loadCredentials() {
             console.log('https callback URL detected: assuming a reverse proxy terminates TLS and forwards to the local listener on port 3000 (see README "Cloud Server Authentication").');
         }
 
-        oauth2Client = new OAuth2Client(
-            keys.client_id,
-            keys.client_secret,
-            callback
-        );
+        oauth2Client = new OAuth2Client({
+            clientId: keys.client_id,
+            clientSecret: keys.client_secret,
+            redirectUri: callback,
+        });
 
         if (fs.existsSync(CREDENTIALS_PATH)) {
             const credentials = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8'));

@@ -22,3 +22,5 @@ Rebuild: `cd vendor/gmail-mcp-fork && npm ci && npm run build`
 Run: `run.sh` (installs prod deps on first run, then execs `dist/index.js`).
 
 Local transport change: the stdio entry uses MCP TypeScript SDK 2.4.0 for both legacy initialization and 2026-07-28 discovery.
+
+Local security dependency upgrade (2026-12-20): upgraded `zod` to `^4.6.7` (replaced `zod-to-json-schema` with Zod v4 native `z.toJSONSchema`), `googleapis` to `^191.0.0`, `google-auth-library` to `^11.4.1` (options-object `OAuth2Client` constructor), `engines.node` to `>=22`, `@types/node` to `^22.0.0`, and `vitest` to `^5.1.2`; removed unused `mcp-evals`; added isolated `vitest.config.ts`; rebuilt `dist/`. Note: building with `googleapis@191` type definitions uses ~1.7 GB heap (`NODE_OPTIONS="--max-old-space-size=2048" npm run build`).
