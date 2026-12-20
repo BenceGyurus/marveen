@@ -139,6 +139,7 @@ import { tryHandleFleetFreeze } from './web/routes/fleet-freeze.js'
 import { initGromzoConsentWatch, tryHandleGromzo } from './web/routes/gromzo.js'
 import { tryHandleGromzoRelay } from './web/routes/gromzo-relay.js'
 import { tryHandleTokenUsage } from './web/routes/token-usage.js'
+import { tryHandleTokenXray } from './web/routes/token-xray.js'
 import { tryHandleCosts, startCostsSyncTask } from './web/routes/costs.js'
 import { tryHandleIdeas } from './web/routes/ideas.js'
 import { tryHandleNotes } from './web/routes/notes.js'
@@ -498,6 +499,9 @@ export function startWebServer(port = 3420): http.Server {
           case 'token-usage':
             if (await tryHandleTokenUsage(routeCtx)) return
             break
+          case 'token-xray':
+            if (await tryHandleTokenXray(routeCtx)) return
+            break
           case 'costs':
             if (await tryHandleCosts(routeCtx)) return
             break
@@ -607,6 +611,7 @@ export function startWebServer(port = 3420): http.Server {
       if (await tryHandleGromzo(routeCtx)) return
       if (await tryHandleGromzoRelay(routeCtx)) return
       if (await tryHandleTokenUsage(routeCtx)) return
+      if (await tryHandleTokenXray(routeCtx)) return
       if (await tryHandleCosts(routeCtx)) return
       if (await tryHandleIdeas(routeCtx)) return
       if (await tryHandlePdfRender(routeCtx)) return

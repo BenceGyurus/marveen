@@ -148,6 +148,7 @@ body {
   right: -1px;
   bottom: 100%;
   height: 100vh;
+  height: 100dvh;
   background: var(--bg-card);
   border-right: 1px solid var(--border);
   pointer-events: none;
@@ -184,6 +185,7 @@ body {
     right: 0;
     bottom: 100%;
     height: 100vh;
+    height: 100dvh;
     background: var(--bg-card);
     pointer-events: none;
   }
@@ -1012,6 +1014,7 @@ main {
   grid-template-columns: repeat(auto-fit, minmax(var(--kanban-col-min), 1fr));
   gap: 12px;
   min-height: calc(100vh - 160px);
+  min-height: calc(100dvh - 160px);
 }
 /* Both the flat board and the swimlane board carry .kanban-board; an
    explicit [hidden] override is required because the unconditional
@@ -1825,7 +1828,6 @@ main {
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   resize: vertical;
   transition: all var(--transition);
 }
@@ -1839,7 +1841,6 @@ main {
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 
 .form-row {
@@ -2276,7 +2277,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   line-height: 1.6;
   color: var(--text);
   resize: vertical;
-  outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 .code-textarea:focus {
@@ -2891,7 +2891,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 .input:focus { border-color: var(--accent-foreground); }
 
@@ -2919,7 +2918,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-family: inherit;
   color: var(--text);
   transition: all var(--transition);
-  outline: none;
 }
 /* Checkbox/radio inputs must not inherit the width:100% + padding meant for
    text fields -- inside a flex label that stretches the box to full width and
@@ -3495,7 +3493,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 14px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: all var(--transition);
 }
 .mem-search:focus {
@@ -3511,7 +3508,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 .mem-search-mode {
   padding: 8px 10px;
@@ -3521,7 +3517,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 12px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 
 /* === Memory Tabs === */
@@ -4461,7 +4456,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 14px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 .recall-search:focus {
@@ -4488,7 +4482,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   width: 170px;
   transition: border-color var(--transition), box-shadow var(--transition);
   color-scheme: dark;
@@ -4507,7 +4500,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 .recall-expr:focus {
@@ -4526,7 +4518,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: border-color var(--transition);
   min-width: 130px;
 }
@@ -4861,7 +4852,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius);
   color: var(--text);
   font-size: 14px;
-  outline: none;
   transition: border-color var(--transition);
 }
 .vault-search:focus { border-color: var(--accent-foreground); }
@@ -4984,7 +4974,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius-sm);
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 .vault-card-edit-form .input:focus,
 .connector-external-add .input:focus { border-color: var(--accent-foreground); }
@@ -5903,7 +5892,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .catalog-env-group input:focus {
   border-color: var(--border-focus);
-  outline: none;
 }
 
 /* === Status Page === */
@@ -6164,7 +6152,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius-sm);
   color: var(--text);
   font-size: 13px;
-  outline: none;
   transition: border-color var(--transition);
 }
 
@@ -6271,7 +6258,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   line-height: 1.6;
   color: var(--text-secondary);
   resize: vertical;
-  outline: none;
   margin-top: 8px;
   box-sizing: border-box;
 }
@@ -7283,7 +7269,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border: 1px solid var(--border);
   background: var(--bg-input);
   color: var(--text);
-  outline: none;
   width: 200px;
   transition: border-color var(--transition);
 }
@@ -7620,7 +7605,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   width: 100%;
   box-sizing: border-box;
 }
-.chat-compose-input:focus { outline: none; border-color: var(--accent-foreground); }
+.chat-compose-input:focus { border-color: var(--accent-foreground); }
 .chat-send-btn {
   height: 38px !important;
   width: auto !important;
@@ -8595,7 +8580,7 @@ body {
 /* === Team notes ("Jegyzetek") === */
 .notes-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 16px; }
 .notes-form .input { min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--text); font-size: 14px; font-family: inherit; }
-.notes-form .input:focus { outline: none; border-color: var(--accent-foreground); }
+.notes-form .input:focus { border-color: var(--accent-foreground); }
 .notes-form-content { flex: 1 1 280px; }
 .notes-table-wrap { margin-bottom: 16px; }
 .notes-table td { vertical-align: top; }
@@ -8935,4 +8920,41 @@ button:active:not(:disabled) { filter: brightness(0.94); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* === Token X-Ray === */
+.tu-xray-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.tu-xray-head h3 { margin: 0; }
+.tu-xray-note { color: var(--text-muted); font-size: 12px; }
+.tu-xray-status { color: var(--text-muted); font-size: 13px; padding: 6px 0; }
+.tu-xray-status.err { color: var(--danger); }
+.tu-xray-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.tu-xray-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.tu-xray-table th,
+.tu-xray-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.tu-xray-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+.tu-xray-table tr.tu-xray-cliff td {
+  color: var(--danger);
+  font-weight: 600;
 }

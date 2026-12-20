@@ -9,6 +9,22 @@
 <style>
   /* VIDEOREVIEW1002: page-local layout on top of the dashboard tokens. */
   /* The dashboard body is a grid (sidebar layout); this page is a single column. */
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413;
+      --bg-card: #1f1e1d;
+      --bg-card-hover: #262624;
+      --bg-input: #30302e;
+      --bg-code: #262624;
+      --text: #faf9f5;
+      --text-secondary: #b0aea5;
+      --text-muted: #a4a299;
+      --border: #3d3d3a;
+      --accent-foreground: #e5a18a;
+      --warning: #dfb958;
+      --shadow-sm: none;
+    }
+  }
   body { display: block; background: var(--bg); color: var(--text); margin: 0; }
   .vr { max-width: 1400px; margin: 0 auto; padding: 16px; box-sizing: border-box; }
   .vr-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }

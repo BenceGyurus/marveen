@@ -23909,11 +23909,62 @@ async function loadTuContext(agent) {
   } catch { /* the inspector is independent of historical usage */ }
 }
 
+async function loadTuXray() {
+  const status = document.getElementById('tuXrayStatus')
+  const wrap = document.getElementById('tuXrayWrap')
+  const tbody = document.getElementById('tuXrayBody')
+  if (!status || !wrap || !tbody) return
+  status.textContent = t('tokenUsage.xray_loading')
+  status.className = 'tu-xray-status'
+  wrap.hidden = true
+  try {
+    const res = await fetch('/api/token-xray/fleet')
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    const data = await res.json()
+    const rows = Array.isArray(data?.agents) ? data.agents : []
+    if (rows.length === 0) {
+      status.textContent = t('tokenUsage.xray_empty')
+      tbody.replaceChildren()
+      return
+    }
+    const trs = rows.map(row => {
+      const tr = document.createElement('tr')
+      if (row.nearLongContextCliff) tr.className = 'tu-xray-cliff'
+      const cells = [
+        row.agent,
+        row.model || '-',
+        tuFormatTokens(row.instructionTokens || 0),
+        tuFormatTokens(row.soulTokens || 0),
+        tuFormatTokens(row.mcpEstimatedSchemaTokens || 0) + ' (' + (row.mcpServers || 0) + ')',
+        tuFormatTokens(row.skillFrontmatterTokens || 0) + ' (' + (row.skillCount || 0) + ')',
+        tuFormatTokens(row.baseOverheadTokens || 0),
+        row.activeContextTokens == null
+          ? '-'
+          : tuFormatTokens(row.activeContextTokens) + (row.nearLongContextCliff ? ' (!)' : ''),
+      ]
+      for (const value of cells) {
+        const td = document.createElement('td')
+        td.textContent = String(value)
+        tr.appendChild(td)
+      }
+      return tr
+    })
+    tbody.replaceChildren(...trs)
+    status.textContent = ''
+    wrap.hidden = false
+  } catch {
+    tbody.replaceChildren()
+    status.textContent = t('tokenUsage.xray_error')
+    status.className = 'tu-xray-status err'
+  }
+}
+
 async function loadTokenUsage() {
   renderProviderStatus('tokenProviders')
   const { from, to } = tuGetTimeRange()
   const agent = tuSelectedAgent
   void loadTuContext(agent)
+  void loadTuXray()
 
   const params = new URLSearchParams()
   if (from) params.set('from', from)

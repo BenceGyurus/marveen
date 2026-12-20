@@ -2240,6 +2240,31 @@
         <dl id="tuContextDetails" aria-live="polite"></dl>
       </section>
 
+      <section class="overview-card" id="tuXrayPanel">
+        <div class="tu-xray-head">
+          <h3 data-i18n="tokenUsage.xray_title">Token X-Ray</h3>
+          <span class="tu-xray-note" data-i18n="tokenUsage.xray_subtitle">Alap körönkénti terhelés becslése (200k felett 2x ársáv)</span>
+        </div>
+        <div id="tuXrayStatus" class="tu-xray-status" aria-live="polite"></div>
+        <div class="tu-xray-wrap" id="tuXrayWrap" hidden>
+          <table class="tu-xray-table">
+            <thead>
+              <tr>
+                <th data-i18n="tokenUsage.xray_col_agent">Ágens</th>
+                <th data-i18n="tokenUsage.xray_col_model">Modell</th>
+                <th data-i18n="tokenUsage.xray_col_instr">Utasítások</th>
+                <th data-i18n="tokenUsage.xray_col_soul">SOUL</th>
+                <th data-i18n="tokenUsage.xray_col_mcp">MCP séma</th>
+                <th data-i18n="tokenUsage.xray_col_skills">Skillek</th>
+                <th data-i18n="tokenUsage.xray_col_base">Alap összesen</th>
+                <th data-i18n="tokenUsage.xray_col_active">Aktív kontextus</th>
+              </tr>
+            </thead>
+            <tbody id="tuXrayBody"></tbody>
+          </table>
+        </div>
+      </section>
+
       <div class="overview-card" style="margin-bottom:16px">
         <h3 data-i18n="tokenUsage.timeline_title">Idővonal</h3>
         <div style="height:370px;position:relative;overflow:hidden">
