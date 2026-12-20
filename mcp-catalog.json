@@ -250,5 +250,23 @@
     "authType": "none",
     "authNote": "Nincs auth. Headed mode-hoz adjuk hozzá az --headed flag-et az args-hoz.",
     "infoUrl": "https://github.com/microsoft/playwright-mcp"
+  },
+  {
+    "id": "gemini-file-search",
+    "name": "Gemini File Search (managed RAG)",
+    "description": "Opcionális helyi MCP szerver nagy dokumentumtárakhoz (PDF, DOCX, TXT, kód). A Google kezeli a chunkolást, az embeddinget és a forráshivatkozásos keresést; a tárolás és a query embedding ingyenes.",
+    "type": "local",
+    "category": "ai",
+    "icon": "🔎",
+    "command": "bash",
+    "args": [
+      "plugins/gemini-file-search/run.sh"
+    ],
+    "env": {
+      "GEMINI_API_KEY": ""
+    },
+    "authType": "apikey",
+    "authNote": "API kulcs: Google AI Studio (GEMINI_API_KEY vagy GOOGLE_API_KEY). Opcionális GEMINI_FILE_SEARCH_ALLOWED_DIRS a helyi feltöltési mappák korlátozására.",
+    "infoUrl": "https://ai.google.dev/gemini-api/docs/file-search"
   }
 ]
