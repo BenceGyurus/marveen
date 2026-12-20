@@ -20,6 +20,7 @@ import { parseStoreWatchExclude } from './config-registry.js'
 import { ownerAlertChatOverride, resolveOwnerChatId } from './owner-chat.js'
 import { initDatabase, backfillEmbeddings } from './db.js'
 import { runDecaySweep, runDailyDigest, armDailyDigest } from './memory.js'
+import { scheduleMemoryConsolidation } from './memory-consolidation.js'
 import { scheduleDecaySweep } from './decay-schedule.js'
 import { DECAY_SWEEP_INTERVAL_MS } from './db.js'
 import { initHeartbeat, stopHeartbeat, ensureHeartbeatWorkerHidden } from './heartbeat.js'
@@ -430,6 +431,7 @@ function releaseLock(): void {
 // acquireLock wrote the pidfile -- we still need to drop the heartbeat /
 // digest timers and release the pidfile on the way out).
 let stopDecaySweep: (() => void) | null = null
+let stopMemoryConsolidation: (() => void) | null = null
 let digestTimer: NodeJS.Timeout | null = null
 let logRotationInterval: NodeJS.Timeout | null = null
 let scheduledRunSnapshotSweepInterval: NodeJS.Timeout | null = null
@@ -455,6 +457,7 @@ const shutdown = (): void => {
     try { stopChannelRequestWatcher() } catch (err) { logger.warn({ err }, 'stopChannelRequestWatcher threw during shutdown') }
     try { stopStoreWatcher() } catch (err) { logger.warn({ err }, 'stopStoreWatcher threw during shutdown') }
     if (stopDecaySweep) stopDecaySweep()
+    if (stopMemoryConsolidation) stopMemoryConsolidation()
     if (digestTimer) clearTimeout(digestTimer)
     if (logRotationInterval) clearInterval(logRotationInterval)
     if (scheduledRunSnapshotSweepInterval) clearInterval(scheduledRunSnapshotSweepInterval)
@@ -603,6 +606,9 @@ async function main(): Promise<void> {
   // dashboard port closed for seconds on every start.
   stopDecaySweep = scheduleDecaySweep(runDecaySweep, DECAY_SWEEP_INTERVAL_MS)
   logger.info('Memoria leepulesi ciklus beallitva (24 oras, az elso sopres 60 mp mulva)')
+
+  stopMemoryConsolidation = scheduleMemoryConsolidation()
+  logger.info('Memoria konszolidacio utemezve (alapertelmezes szerint kikapcsolva, MEMORY_CONSOLIDATION_ENABLED=1)')
 
   // Log rotation (LOGROTATE910): copytruncate on the launcher-redirected
   // logs, size-capped, hourly check. Runs inside the dashboard so every

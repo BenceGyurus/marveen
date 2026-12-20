@@ -11716,6 +11716,16 @@ function buildGraph(memories) {
       node.connectionCount += 2
       graphNodes[target].connectionCount += 2
     }
+    for (const ref of node.mem.consolidation_refs ?? []) {
+      const target = indexById.get(ref.id)
+      if (target === undefined || target === source) continue
+      const key = `${Math.min(source, target)}:${Math.max(source, target)}`
+      if (linked.has(key)) continue
+      linked.add(key)
+      graphEdges.push({ source, target, strength: 1.5, reference: true, consolidated: true })
+      node.connectionCount += 1.5
+      graphNodes[target].connectionCount += 1.5
+    }
   }
 
   for (let i = 0; i < graphNodes.length; i++) {

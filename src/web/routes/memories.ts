@@ -5,9 +5,12 @@ import {
   recordMemoryUse, getMemoryUseSummaries, getMemoryUseTrackingStart,
   getMemoryById, deleteMemoryById, getMemoryVersions, consumeApproval, escapeLike,
   retractMemory, saveAgentMemorySuperseding,
+  listMemoryConsolidations, getConsolidationEdgesForMemoryIds,
   MEMORY_SELECT_COLS,
   type Memory, type MemoryRow, type Approval,
 } from '../../db.js'
+import { getMemoryConsolidationStatus, runMemoryConsolidationOnce } from '../../memory-consolidation.js'
+import { mayActAsOwner, refuseOwner } from './auth.js'
 import { MAIN_AGENT_ID, OLLAMA_URL, MEMORY_IMPORT_CATEGORIZE_MODEL, APP_TZ, MEMORY_CONTENT_FILTER_STRICT_COMMANDS } from '../../config.js'
 import { createHash } from 'crypto'
 import { readAutonomyLevel } from '../autonomy-level.js'
@@ -473,25 +476,75 @@ export async function tryHandleMemories(ctx: RouteContext): Promise<boolean> {
     return true
   }
 
+  if (path === '/api/memories/consolidations' && method === 'GET') {
+    const agent = url.searchParams.get('agent') || undefined
+    const limitRaw = parseInt(url.searchParams.get('limit') || '30', 10)
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 100) : 30
+    jsonMaybeGzip(req, res, {
+      ...getMemoryConsolidationStatus(agent),
+      consolidations: listMemoryConsolidations(agent, limit),
+    })
+    return true
+  }
+
+  if (path === '/api/memories/consolidations/run' && method === 'POST') {
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Running memory consolidation needs the dashboard login (an owner session).')
+      return true
+    }
+    let agentId: string | undefined
+    let dryRun = false
+    let maxBatch: number | undefined
+    try {
+      const raw = (await readBody(req)).toString().trim()
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          json(res, { error: 'The body must be a JSON object' }, 400)
+          return true
+        }
+        if (typeof parsed.agentId === 'string' && parsed.agentId.trim()) agentId = parsed.agentId.trim()
+        if (typeof parsed.dryRun === 'boolean') dryRun = parsed.dryRun
+        if (typeof parsed.maxBatch === 'number' && Number.isInteger(parsed.maxBatch)) maxBatch = parsed.maxBatch
+      }
+    } catch {
+      json(res, { error: 'Invalid JSON body' }, 400)
+      return true
+    }
+    const result = await runMemoryConsolidationOnce({ agentId, dryRun, maxBatch })
+    json(res, result, result.status === 'error' ? 502 : 200)
+    return true
+  }
+
   if (path === '/api/memories/graph' && method === 'GET') {
     const agent = url.searchParams.get('agent') || ''
     const active = agent ? getAgentMemories(agent, 120) : getMemoriesForChat(120)
     const activeIds = new Set(active.map(memory => memory.id))
+    const consolidationEdges = getConsolidationEdgesForMemoryIds([...activeIds])
     const linkedIds = new Set<number>()
     const nodes = active.map(memory => {
       const chain_refs = parseSupersedeRefs(memory.id, memory.content)
+      const consolidation_refs = consolidationEdges.get(memory.id) ?? []
       const replaced = String(memory.supersedes || '').split(',').map(Number)
-      for (const id of [...replaced, ...chain_refs.map(ref => ref.id)]) {
+      for (const id of [...replaced, ...chain_refs.map(ref => ref.id), ...consolidation_refs.map(ref => ref.id)]) {
         if (Number.isSafeInteger(id) && id > 0 && !activeIds.has(id) && linkedIds.size < 80) linkedIds.add(id)
       }
-      return { ...memory, embedding: undefined, chain_refs }
+      return { ...memory, embedding: undefined, chain_refs, consolidation_refs }
     })
     const placeholders = [...linkedIds].map(() => '?').join(',')
     const linked = linkedIds.size > 0
       ? getDb().prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id IN (${placeholders})${agent ? " AND (agent_id = ? OR category = 'shared')" : ''}`)
         .all(...linkedIds, ...(agent ? [agent] : [])) as Memory[]
       : []
-    jsonMaybeGzip(req, res, [...nodes, ...linked.map(memory => ({ ...memory, embedding: undefined }))])
+    const linkedEdges = getConsolidationEdgesForMemoryIds(linked.map(m => m.id))
+    jsonMaybeGzip(req, res, [
+      ...nodes,
+      ...linked.map(memory => ({
+        ...memory,
+        embedding: undefined,
+        consolidation_refs: linkedEdges.get(memory.id) ?? [],
+      })),
+    ])
     return true
   }
 

@@ -858,6 +858,33 @@ export function initDatabase(dbPathOverride?: string): void {
     )
   `)
 
+  // Always-On Memory Agent consolidation ledger (non-invasive: memories rows
+  // and FTS triggers stay untouched). One consolidation summarizes a batch of
+  // memories into a compact insight and cross-references between real ids.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_consolidations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id TEXT NOT NULL,
+      source_ids TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      insight TEXT NOT NULL,
+      connections TEXT NOT NULL DEFAULT '[]',
+      model TEXT,
+      insight_memory_id INTEGER,
+      created_at INTEGER NOT NULL
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_consolidations_agent_created ON memory_consolidations(agent_id, created_at DESC)`)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_consolidation_sources (
+      consolidation_id INTEGER NOT NULL,
+      memory_id INTEGER NOT NULL,
+      consolidated_at INTEGER NOT NULL,
+      PRIMARY KEY (consolidation_id, memory_id)
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_consolidation_sources_memory ON memory_consolidation_sources(memory_id)`)
+
   db.exec(`CREATE INDEX IF NOT EXISTS idx_kanban_status ON kanban_cards(status, archived_at)`)
 
   db.exec(`
@@ -2614,6 +2641,221 @@ export function saveMemory(
   memoryCacheInvalidate(agentId)
 
   scheduleEmbedding(id, content, undefined)
+}
+
+export interface MemoryConsolidationConnection {
+  from_id: number
+  to_id: number
+  relationship: string
+}
+
+export interface MemoryConsolidationRow {
+  id: number
+  agent_id: string
+  source_ids: number[]
+  summary: string
+  insight: string
+  connections: MemoryConsolidationConnection[]
+  model: string | null
+  insight_memory_id: number | null
+  created_at: number
+}
+
+export interface MemoryConsolidationEdge {
+  id: number
+  relationship: string
+  consolidation_id: number
+}
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed as T[] : []
+  } catch {
+    return []
+  }
+}
+
+export function getUnconsolidatedMemories(agentId?: string, limit = 20): Memory[] {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit) || 20, 100))
+  const params: unknown[] = []
+  let agentClause = ''
+  if (agentId) {
+    agentClause = ' AND agent_id = ?'
+    params.push(agentId)
+  }
+  params.push(safeLimit)
+  return db.prepare(
+    `SELECT ${MEMORY_SELECT_COLS} FROM memories
+     WHERE retracted_at IS NULL
+       AND content NOT LIKE '[Napi naplo %'
+       AND (topic_key IS NULL OR topic_key NOT LIKE 'consolidation:%')
+       AND id NOT IN (SELECT memory_id FROM memory_consolidation_sources)${agentClause}
+     ORDER BY created_at ASC, id ASC
+     LIMIT ?`,
+  ).all(...params) as Memory[]
+}
+
+export function countUnconsolidatedMemories(agentId?: string): number {
+  const params: unknown[] = []
+  let agentClause = ''
+  if (agentId) {
+    agentClause = ' AND agent_id = ?'
+    params.push(agentId)
+  }
+  const row = db.prepare(
+    `SELECT COUNT(*) AS c FROM memories
+     WHERE retracted_at IS NULL
+       AND content NOT LIKE '[Napi naplo %'
+       AND (topic_key IS NULL OR topic_key NOT LIKE 'consolidation:%')
+       AND id NOT IN (SELECT memory_id FROM memory_consolidation_sources)${agentClause}`,
+  ).get(...params) as { c: number }
+  return row?.c ?? 0
+}
+
+export function listUnconsolidatedAgents(minCount: number): Array<{ agent_id: string; count: number }> {
+  const floor = Math.max(1, Math.floor(minCount) || 1)
+  return db.prepare(
+    `SELECT agent_id, COUNT(*) AS count FROM memories
+     WHERE retracted_at IS NULL
+       AND content NOT LIKE '[Napi naplo %'
+       AND (topic_key IS NULL OR topic_key NOT LIKE 'consolidation:%')
+       AND id NOT IN (SELECT memory_id FROM memory_consolidation_sources)
+     GROUP BY agent_id
+     HAVING COUNT(*) >= ?
+     ORDER BY count DESC, agent_id ASC`,
+  ).all(floor) as Array<{ agent_id: string; count: number }>
+}
+
+export function saveConsolidatedInsightMemory(
+  agentId: string,
+  content: string,
+  topicKey: string,
+): number {
+  const now = Math.floor(Date.now() / 1000)
+  const info = db.prepare(
+    `INSERT INTO memories (chat_id, topic_key, content, sector, salience, created_at, accessed_at, agent_id, category, auto_generated)
+     VALUES ('consolidation', ?, ?, 'semantic', 1.0, ?, ?, ?, 'warm', 1)`,
+  ).run(topicKey, content, now, now, agentId)
+  const id = Number(info.lastInsertRowid)
+  memoryCacheInvalidate(agentId)
+  scheduleEmbedding(id, content, undefined)
+  return id
+}
+
+export function saveMemoryConsolidation(input: {
+  agent_id: string
+  source_ids: number[]
+  summary: string
+  insight: string
+  connections: MemoryConsolidationConnection[]
+  model: string | null
+  insight_memory_id: number | null
+  created_at?: number
+}): MemoryConsolidationRow {
+  const createdAt = input.created_at ?? Math.floor(Date.now() / 1000)
+  const uniqueIds = [...new Set(input.source_ids.filter((id) => Number.isSafeInteger(id) && id > 0))]
+  const tx = db.transaction(() => {
+    const info = db.prepare(
+      `INSERT INTO memory_consolidations (agent_id, source_ids, summary, insight, connections, model, insight_memory_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.agent_id,
+      JSON.stringify(uniqueIds),
+      input.summary,
+      input.insight,
+      JSON.stringify(input.connections),
+      input.model,
+      input.insight_memory_id,
+      createdAt,
+    )
+    const consolidationId = Number(info.lastInsertRowid)
+    const insertSource = db.prepare(
+      'INSERT OR IGNORE INTO memory_consolidation_sources (consolidation_id, memory_id, consolidated_at) VALUES (?, ?, ?)',
+    )
+    for (const memId of uniqueIds) {
+      insertSource.run(consolidationId, memId, createdAt)
+    }
+    return consolidationId
+  })
+  const id = tx()
+  return {
+    id,
+    agent_id: input.agent_id,
+    source_ids: uniqueIds,
+    summary: input.summary,
+    insight: input.insight,
+    connections: input.connections,
+    model: input.model,
+    insight_memory_id: input.insight_memory_id,
+    created_at: createdAt,
+  }
+}
+
+export function listMemoryConsolidations(agentId?: string, limit = 50): MemoryConsolidationRow[] {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit) || 50, 200))
+  const params: unknown[] = []
+  let agentClause = ''
+  if (agentId) {
+    agentClause = ' WHERE agent_id = ?'
+    params.push(agentId)
+  }
+  params.push(safeLimit)
+  const rows = db.prepare(
+    `SELECT id, agent_id, source_ids, summary, insight, connections, model, insight_memory_id, created_at
+     FROM memory_consolidations${agentClause}
+     ORDER BY created_at DESC, id DESC
+     LIMIT ?`,
+  ).all(...params) as Array<{
+    id: number
+    agent_id: string
+    source_ids: string
+    summary: string
+    insight: string
+    connections: string
+    model: string | null
+    insight_memory_id: number | null
+    created_at: number
+  }>
+  return rows.map((r) => ({
+    ...r,
+    source_ids: parseJsonArray<number>(r.source_ids).filter((id) => Number.isSafeInteger(id) && id > 0),
+    connections: parseJsonArray<MemoryConsolidationConnection>(r.connections),
+  }))
+}
+
+export function getConsolidationEdgesForMemoryIds(ids: number[]): Map<number, MemoryConsolidationEdge[]> {
+  const out = new Map<number, MemoryConsolidationEdge[]>()
+  const wanted = new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))
+  if (wanted.size === 0) return out
+  const rows = db.prepare(
+    `SELECT id, connections FROM memory_consolidations ORDER BY created_at DESC, id DESC LIMIT 200`,
+  ).all() as Array<{ id: number; connections: string }>
+  const seenPairs = new Set<string>()
+  const pushEdge = (fromId: number, toId: number, relationship: string, consolidationId: number) => {
+    const key = `${fromId}:${toId}`
+    if (seenPairs.has(key)) return
+    seenPairs.add(key)
+    const list = out.get(fromId) ?? []
+    list.push({ id: toId, relationship, consolidation_id: consolidationId })
+    out.set(fromId, list)
+  }
+  for (const row of rows) {
+    const connections = parseJsonArray<MemoryConsolidationConnection>(row.connections)
+    for (const conn of connections) {
+      const fromId = Number(conn?.from_id)
+      const toId = Number(conn?.to_id)
+      if (!Number.isSafeInteger(fromId) || !Number.isSafeInteger(toId) || fromId <= 0 || toId <= 0 || fromId === toId) {
+        continue
+      }
+      if (!wanted.has(fromId) && !wanted.has(toId)) continue
+      const rel = typeof conn?.relationship === 'string' ? conn.relationship.slice(0, 120) : ''
+      if (wanted.has(fromId)) pushEdge(fromId, toId, rel, row.id)
+      if (wanted.has(toId)) pushEdge(toId, fromId, rel, row.id)
+    }
+  }
+  return out
 }
 
 // Build a safe FTS5 MATCH expression from a free-form user query.

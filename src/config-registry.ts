@@ -786,6 +786,63 @@ export const SETTINGS_REGISTRY: SettingDefinition[] = [
     requiresRestart: false,
   },
   {
+    key: 'MEMORY_CONSOLIDATION_ENABLED',
+    type: 'boolean',
+    default: '0',
+    description: 'Always-On Memory Agent háttérkonszolidáció: összefoglalja és összekapcsolja az új emlékeket egy olcsó modellel (Gemini Flash-Lite, Claude Haiku vagy helyi Ollama). Alapból kikapcsolva.',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
+    key: 'MEMORY_CONSOLIDATION_PROVIDER',
+    type: 'string',
+    default: 'auto',
+    valueSet: ['auto', 'gemini', 'anthropic', 'ollama'],
+    description: 'Melyik szolgáltatót használja a memória-konszolidáció (auto: Gemini, ha van kulcs, különben Anthropic, különben kikapcsolt).',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
+    key: 'MEMORY_CONSOLIDATION_MODEL',
+    type: 'string',
+    default: '',
+    validate: (value: string) => {
+      const trimmed = value.trim()
+      if (!trimmed) return null
+      return /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$/.test(trimmed)
+        ? null
+        : 'Érvénytelen modellazonosító (csak betű, szám, ., _, :, /, - engedélyezett, max 96 karakter).'
+    },
+    description: 'Opcionális modell-felülbírálás a memória-konszolidációhoz (üres: gemini-2.5-flash-lite vagy claude-haiku-4-5-20251001; ollama esetén kötelező).',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
+    key: 'MEMORY_CONSOLIDATION_INTERVAL_MINUTES',
+    type: 'int',
+    default: 30,
+    min: 5,
+    max: 1440,
+    description: 'Hány percenként fusson a háttér memória-konszolidáció, ha engedélyezve van.',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
+    key: 'MEMORY_CONSOLIDATION_MIN_BATCH',
+    type: 'int',
+    default: 3,
+    min: 2,
+    max: 20,
+    description: 'Minimum hány konszolidálatlan emlék kell egy ügynöknél ahhoz, hogy az automatikus kör elinduljon.',
+    module: 'system',
+    secret: false,
+    requiresRestart: false,
+  },
+  {
     key: 'MEMORY_RRF_FTS_WEIGHT',
     type: 'string',
     default: '1',
