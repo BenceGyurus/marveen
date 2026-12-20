@@ -17,9 +17,11 @@ async function open(page: Page, opts: { dashboardLang: 'en' | 'hu'; settingsDela
   await page.route('**/api/onboarding/status', (r) => r.fulfill(json({ needsOnboarding: false })))
   await page.route('**/api/marveen', (r) => r.fulfill(json({ mainChannelUnconfigured: 'telegram', channelProvider: 'telegram' })))
   let settingsServed = false
-  await page.route('**/api/settings', async (r) => {
+  await page.route('**/api/settings', (r) =>
+    r.fulfill(json({ settings: [{ key: 'DASHBOARD_LANG', value: opts.dashboardLang, source: 'env' }] })))
+  await page.route('**/api/auth/status', async (r) => {
     await new Promise((res) => setTimeout(res, opts.settingsDelayMs))
-    await r.fulfill(json({ settings: [{ key: 'DASHBOARD_LANG', value: opts.dashboardLang, source: 'env' }] }))
+    await r.fulfill(json({ authenticated: true, method: 'token', lang: opts.dashboardLang }))
     settingsServed = true
   })
   await page.addInitScript(([k, stored]) => {
