@@ -417,6 +417,7 @@ describe('the shipped English seed texts', () => {
       'seed-scheduled-tasks/nap-zaro/SKILL.md', 'seed-scheduled-tasks/post-rollback-diagnose/SKILL.md',
       'seed-skills/ai-fleet-project-execution/SKILL.md', 'seed-skills/ai-fleet-project-execution/references/coordination.md',
       'seed-skills/ai-fleet-project-execution/references/incidents.md', 'seed-skills/ai-fleet-project-execution/references/verification.md',
+      'seed-skills/anti-slop-craft/SKILL.md',
       'seed-skills/approval-request-handling/SKILL.md', 'seed-skills/bridge-szolgaltatas-lapok/SKILL.md',
       'seed-skills/channel-plugin-duplicate-socket/SKILL.md', 'seed-skills/fleet-helper/SKILL.md', 'seed-skills/fleet-helper/scripts/README.md',
       'seed-skills/fleet-hygiene/SKILL.md', 'seed-skills/github-pr-rebase-merge/SKILL.md', 'seed-skills/handoff/SKILL.md',

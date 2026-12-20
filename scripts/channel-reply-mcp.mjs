@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { listTelegramImages, readTelegramImage, telegramImageMimeType } from './telegram-image-cache.mjs'
+import { humanizeOutboundCopy } from './lib/human-copy-filter.mjs'
 
 const SERVER_NAME = 'marveen_telegram'
 const SERVER_VERSION = '1.0.0'
@@ -121,7 +122,8 @@ function splitChunks(text, limit = TELEGRAM_MAX_CHUNK) {
 
 async function sendTelegramReply(args) {
   const rawChatId = String(args?.chat_id ?? '').trim()
-  const text = String(args?.text ?? '')
+  const rawText = String(args?.text ?? '')
+  const text = humanizeOutboundCopy(rawText).text
   const replyToRaw = args?.reply_to_message_id ?? args?.reply_to
   const replyTo = replyToRaw !== undefined && replyToRaw !== null && String(replyToRaw).trim() !== ''
     ? Number(replyToRaw)
@@ -173,7 +175,8 @@ async function sendTelegramReply(args) {
 async function sendTelegramPhoto(args) {
   const rawChatId = String(args?.chat_id ?? '').trim()
   const photoPath = String(args?.photo_path ?? '').trim()
-  const caption = String(args?.caption ?? '').trim()
+  const rawCaption = String(args?.caption ?? '').trim()
+  const caption = rawCaption ? humanizeOutboundCopy(rawCaption).text.trim() : ''
   const replyToRaw = args?.reply_to_message_id ?? args?.reply_to
   const replyTo = replyToRaw !== undefined && replyToRaw !== null && String(replyToRaw).trim() !== ''
     ? Number(replyToRaw)
