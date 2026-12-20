@@ -16,7 +16,7 @@
 
 - **Időbecslés ember-órákban**: a user expliciten korrigálta hogy "AI nem ember, sokkal gyorsabb". Becslés-aránypár: ember 8 óra = AI flotta ~1 óra (intenzív fókuszban). Ne "1-2 nap" hanem "2-3 óra koncentrált". Ha túlbecsled, a user korrigálni fog.
 
-- **Még pontosabb idősávok task-méretre (kalibráció)**: 
+- **Még pontosabb idősávok task-méretre (kalibráció)**:
   - **Mikro-task (egyetlen fájl-finomítás, kis paramétermódosítás, SVG-attribute-csere)**: AI tempó **1-3 perc**. Pl. logo letterform iteráció, mindegyik 1-2 perc. Ne mondj 30-60 percet, mert a user korrigál ("szerintem gyorsabb ennél sokkal").
   - **Kis-task (egy függvény átírása, egy kompakt PR)**: AI tempó **5-15 perc**.
   - **Közepes-task (több fájlt érintő feature, új connector írása mintára, MCP server adaptálása)**: AI tempó **30-90 perc**.
@@ -45,16 +45,16 @@
   - A diff egyértelmű, alacsony kockázat (UI bugfix, copy update, content tweak)
   - Nincs irreverzibilis hatás (nem migration, nem prod-data, nem money-flow)
   → MERGELJ AUTOMATIKUSAN, csak update-üzenet a usernek hogy merged.
-  
+
   KÉRDEZZ a usertől MIELŐTT mergelnél, ha:
   - DB migration (irreverzibilis schema-change)
   - Production-affecting (money-flow, user-credits, encrypted credentials)
   - Architecture-pivot (új feature scope, ár-változtatás, branding)
   - Stack-PR (több függő PR egymáson, sorrend-érzékeny)
   - Bizonytalanság a PR diff-jében
-  
+
   Reason: a túl-cautious "minden PR-nél engedélyt kérek" lassítja a flotta-throughput-ot. A user a high-confidence routine UI/copy-fixeket gyorsabban akarja átengedni.
-  
+
   How to apply: minden PR-create UTÁN gyors mental risk-check (low/medium/high). LOW = merge automatikusan + status-update. MEDIUM/HIGH = kérdezz. Az ELŐZŐ szabály ("soha ne chain-eld") MARAD a `&&` bash-parancsra (mert egyetlen tool-call-ban túl gyors, a user nem tud közbevágni) -- de a tool-call-szintjéig elkülönített `gh pr create` + várás + `gh pr merge` LOW-risk PR-nél engedélyezett.
 
 - **MVP-phasing javaslat: KÉRDEZD MEG először, ne tegyél fel feltételezést**: új feature javaslásnál NE feltételezd hogy a user MVP-first / phased rollout-ot akar. Pattern: új feature scope-javaslatnál a tervet teljes scope-pal kalkuláld. Ha valamelyik feature-t később akarod, KÉRDEZD: "MVP-vel kezdjem (X tool first pass) vagy rögtön a teljes scope (X+Y minden együtt)?" Ne te dönts a scope-ról (a user bevétel-fókuszú, gyakran teljes funkcionalitást szeret első dobásra). How to apply: új feature/connector/integráció kanban-tervnél, alap-feltételezés legyen full scope, és csak akkor javasolj MVP-t ha nyilvánvalóan túl nagy a koncepció.
@@ -96,7 +96,7 @@
   3. **Várj 1 órát** (Anthropic incidensek tipikusan 15-60 perc alatt megoldódnak)
   4. **`WebFetch status.claude.com`** → ha "Elevated error rates" incidens már resolved
   5. **Restart** inter-agent message-szel a sub-agent task-on
-  
+
   **NEM "holnapra halaszt"** -- a user explicit pattern: aznap próbáld újra 1 óra múlva, ne másnapra. **Memory-ba TODO hot-tier-rel**: konkrét időpont + akció, heartbeat-ek között számon tartani.
 
 - **"Request interrupted by user" heartbeat ablak közelében ≠ user szándékos interrupt**: ha egy Bash parancs vagy hosszabb tool-szekvencia "Request interrupted by user" üzenettel megáll, és ez heartbeat-ablakhoz közel történik (a system-reminderek bemennek), NE feltételezd hogy a user szándékosan beavatkozott. Lehet hogy a Bash-tool background-folyamatának quirk-je, vagy a system reminders-keret limitation-je. **Ellenőrzési pattern**: mielőtt "user interrupt"-ként kezelnél egy ilyen jelet, gondold végig: (1) van-e idézhető Telegram-üzenet ami user-választ tartalmaz? (2) tényleges escape/cancel akció a Tool dialog-on? Ha mindkettőre NEM, akkor heartbeat-quirk, próbáld újra a parancsot.

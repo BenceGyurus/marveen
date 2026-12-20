@@ -16,7 +16,7 @@
 
 - **Estimating in human hours**: the user explicitly corrected this: "AI is not a human, it is much faster". Estimation ratio: 8 human hours = ~1 AI-fleet hour (in intensive focus). Not "1-2 days" but "2-3 focused hours". If you overestimate, the user will correct you.
 
-- **Even more precise time bands by task size (calibration)**: 
+- **Even more precise time bands by task size (calibration)**:
   - **Micro task (a single-file refinement, a small parameter change, an SVG attribute swap)**: AI pace **1-3 minutes**. E.g. logo letterform iterations, 1-2 minutes each. Do not say 30-60 minutes, because the user corrects you ("I think it's much faster than that").
   - **Small task (rewriting one function, one compact PR)**: AI pace **5-15 minutes**.
   - **Medium task (a feature touching several files, writing a new connector from a template, adapting an MCP server)**: AI pace **30-90 minutes**.
@@ -45,16 +45,16 @@
   - The diff is clear, low risk (UI bugfix, copy update, content tweak)
   - There is no irreversible effect (not a migration, not prod data, not a money flow)
   → MERGE AUTOMATICALLY, just send the user an update message that it is merged.
-  
+
   ASK the user BEFORE merging if:
   - DB migration (irreversible schema change)
   - Production-affecting (money flow, user credits, encrypted credentials)
   - Architecture pivot (new feature scope, price change, branding)
   - Stack PR (several dependent PRs on top of each other, order-sensitive)
   - Uncertainty in the PR diff
-  
+
   Reason: the over-cautious "I ask for permission on every PR" slows down fleet throughput. The user wants high-confidence routine UI/copy fixes to go through faster.
-  
+
   How to apply: AFTER every PR create, do a quick mental risk check (low/medium/high). LOW = merge automatically + status update. MEDIUM/HIGH = ask. The EARLIER rule ("never chain it") STAYS for the `&&` bash command (because in a single tool call it is too fast, the user cannot step in), but a `gh pr create` + wait + `gh pr merge` separated down to the tool-call level is allowed for a LOW-risk PR.
 
 - **MVP phasing proposal: ASK first, do not assume**: when proposing a new feature, do NOT assume that the user wants MVP-first / a phased rollout. Pattern: when proposing a new feature scope, calculate the plan with the full scope. If you want some feature later, ASK: "Should I start with an MVP (X tool first pass) or go straight to the full scope (X+Y all together)?" Do not decide the scope yourself (the user is revenue-focused and often likes full functionality in the first throw). How to apply: in a kanban plan for a new feature/connector/integration, the default assumption is full scope, and only propose an MVP if the concept is obviously too big.
@@ -96,7 +96,7 @@
   3. **Wait 1 hour** (Anthropic incidents are typically resolved within 15-60 minutes)
   4. **`WebFetch status.claude.com`** → whether the "Elevated error rates" incident is already resolved
   5. **Restart** the sub-agent task with an inter-agent message
-  
+
   **NOT "postpone to tomorrow"**: the user's explicit pattern is to retry the same day after 1 hour, not the next day. **TODO in memory, hot tier**: a concrete time + action, tracked between heartbeats.
 
 - **"Request interrupted by user" near a heartbeat window ≠ an intentional user interrupt**: if a Bash command or a longer tool sequence stops with a "Request interrupted by user" message, and this happens close to a heartbeat window (the system reminders come in), do NOT assume that the user intervened on purpose. It may be a quirk of the Bash tool's background process, or a limitation of the system reminders frame. **Check pattern**: before treating such a signal as a "user interrupt", think it through: (1) is there a quotable Telegram message containing a user reply? (2) an actual escape/cancel action on the tool dialog? If the answer to both is NO, it is a heartbeat quirk; retry the command.

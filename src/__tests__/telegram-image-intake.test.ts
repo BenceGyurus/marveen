@@ -94,7 +94,8 @@ describe('Telegram image intake', () => {
     symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir')
     mkdirSync(scriptDir)
     mkdirSync(stateDir)
-    for (const script of ['channel-reply-mcp.mjs', 'telegram-image-cache.mjs']) {
+    mkdirSync(join(scriptDir, 'lib'))
+    for (const script of ['channel-reply-mcp.mjs', 'telegram-image-cache.mjs', 'lib/human-copy-filter.mjs']) {
       copyFileSync(resolve('scripts', script), join(scriptDir, script))
     }
     writeFileSync(join(stateDir, '.env'), 'TELEGRAM_BOT_TOKEN=' + token + '\n')

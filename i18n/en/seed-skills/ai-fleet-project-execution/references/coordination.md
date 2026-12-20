@@ -4,7 +4,7 @@
 
 The user hands over a project with the instruction "take it through as a team, on your own". Triggers:
 - "I'm leaving it to you, get it done"
-- "Keep giving the agents tasks", 
+- "Keep giving the agents tasks",
 - "I don't want to interfere, I only want the weekly report"
 
 ## KANBAN-FIRST workflow (MANDATORY default)

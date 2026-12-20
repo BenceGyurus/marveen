@@ -10,7 +10,12 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { listTelegramImages, readTelegramImage, telegramImageMimeType } from './telegram-image-cache.mjs'
-import { humanizeOutboundCopy } from './lib/human-copy-filter.mjs'
+
+let humanizeOutboundCopy = (text) => ({ text, changed: false, rulesApplied: [] })
+try {
+  const mod = await import('./lib/human-copy-filter.mjs')
+  if (typeof mod.humanizeOutboundCopy === 'function') humanizeOutboundCopy = mod.humanizeOutboundCopy
+} catch { /* standalone script copy without scripts/lib falls back to passthrough */ }
 
 const SERVER_NAME = 'marveen_telegram'
 const SERVER_VERSION = '1.0.0'

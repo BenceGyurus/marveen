@@ -4,7 +4,7 @@
 
 A user átad egy projektet "csapatként vigyétek végig önállóan" instrukcióval. Triggerek:
 - "Rátok bízom, csináljátok"
-- "Folyamatosan adj feladatokat az ágenseknek", 
+- "Folyamatosan adj feladatokat az ágenseknek",
 - "Nem akarok beleszólni, csak a heti riportot kérem"
 
 ## KANBAN-FIRST workflow (KÖTELEZŐ alapértelmezés)
