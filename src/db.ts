@@ -1,14 +1,17 @@
 import Database from 'better-sqlite3'
 import { join } from 'node:path'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, chmodSync, openSync, closeSync, statSync } from 'node:fs'
-import { STORE_DIR, DB_FILENAME, ALLOWED_CHAT_ID, OLLAMA_URL, APP_TZ, EMBED_URL, EMBED_MODEL, EMBED_DIMS, MAIN_AGENT_ID } from './config.js'
+import { STORE_DIR, DB_FILENAME, ALLOWED_CHAT_ID, OLLAMA_URL, APP_TZ, EMBED_URL, EMBED_API_KEY, EMBED_MODEL, EMBED_DIMS, MAIN_AGENT_ID, KANBAN_LABEL_COLORS } from './config.js'
 import { isSearchStopword } from './memory-search-stopwords.js'
 import { getEffectiveSettingValue } from './settings-store.js'
 import { logger } from './logger.js'
 import { TOOL_TIMEOUTS } from './tool-timeouts.js'
 import { triggerLikeClause } from './homoglyph.js'
+import type { KanbanWaitReason } from './board-text.js'
 import type { LiveKanban } from './web/heartbeat-kanban-verify.js'
-import { compareDeliveryOrder, deliveryRankSql } from './delivery-order.js'
+import { compareDeliveryOrder, deliveryRankSql, rankedSenders } from './delivery-order.js'
+import { ensureInboundSigKey, rowSigOk, signRow } from './inbound-sig.js'
 import { toBudapestTs, type TsRange } from './date-range.js'
 
 let db: Database.Database
@@ -126,23 +129,25 @@ function ensureKanbanClaimSchemaStep(d: Database.Database): boolean {
   return true
 }
 
-// Parsed-embedding cache for vectorSearch. vectorSearch used to SELECT * every embedded
-// memory and JSON.parse each vector (~16 KB of JSON text) on EVERY call, synchronously:
-// on a store with ~8400 vectors that held the event loop for 0.8-2.2 s per call, and
-// memory recall runs it on every inbound message. The parsed vectors live
-// here, keyed by memory id and fingerprinted by octet_length(embedding), which SQLite
-// reads from the record header without loading the value. Every in-process write of an
-// embedding also drops its entry (forgetCachedEmbedding), and initDatabase() and
-// clearMemoryCache() empty the cache. A tool that rewrites vectors from OUTSIDE this
-// process is caught by the fingerprint in the normal case (a different vector almost
-// always has a different JSON byte length) and in every case by a restart. Declared
-// above initDatabase so no code path can reach it inside its temporal dead zone.
-// vec: the stored text parsed to an array of plain numbers (the normal case).
-// Otherwise vec is null and `parsed` holds whatever JSON.parse returned, or `failed`
-// says it threw; such a row is scored by the old code verbatim (see vectorSearch).
-type CachedEmbedding = { len: number; vec: Float64Array | null; parsed: unknown; failed: boolean; normSq: number; norm: number }
+// Cache decoded vectors and norms independently of the memory listing cache.
+type CachedEmbedding = {
+  len: number
+  vec: Float32Array | Float64Array | null
+  parsed: unknown
+  failed: boolean
+  normSq: number
+  bytes: number
+}
 const embeddingCache = new Map<number, CachedEmbedding>()
-const EMBEDDING_CACHE_MAX = 200_000
+const EMBEDDING_CACHE_MAX_BYTES = 32 * 1024 * 1024
+let embeddingCacheBytes = 0
+let embeddingCacheDataVersion: number | undefined
+
+function clearEmbeddingCache(): void {
+  embeddingCache.clear()
+  embeddingCacheBytes = 0
+  embeddingCacheDataVersion = undefined
+}
 
 /**
  * Memory columns excluding the ~16 KB JSON embedding text (replaced with NULL)
@@ -160,7 +165,21 @@ const MEMORY_SELECT_COLS_M =
 function embedIdentity(): string {
   return EMBED_DIMS > 0 ? `${EMBED_MODEL}@${EMBED_DIMS}` : EMBED_MODEL
 }
-export function forgetCachedEmbedding(id: number | bigint): void { embeddingCache.delete(Number(id)) }
+export function forgetCachedEmbedding(id: number | bigint): void {
+  const key = Number(id)
+  const entry = embeddingCache.get(key)
+  if (entry && embeddingCache.delete(key)) embeddingCacheBytes -= entry.bytes
+}
+
+function cacheEmbedding(id: number, entry: CachedEmbedding): void {
+  forgetCachedEmbedding(id)
+  if (entry.bytes > EMBEDDING_CACHE_MAX_BYTES) return
+  while (embeddingCacheBytes + entry.bytes > EMBEDDING_CACHE_MAX_BYTES) {
+    forgetCachedEmbedding(embeddingCache.keys().next().value!)
+  }
+  embeddingCache.set(id, entry)
+  embeddingCacheBytes += entry.bytes
+}
 /** Exposed for tests only. */
 export function getEmbeddingCacheSize(): number { return embeddingCache.size }
 
@@ -171,8 +190,89 @@ export function getEmbeddingCacheSize(): number { return embeddingCache.size }
 // STILL gets pre-create + tighten -- this lets the permission tests exercise the
 // tightening logic on a throwaway file instead of touching the prod DB. The
 // STORE_DIR mkdir stays prod-only; a temp-file override owns its own directory.
+/** Test seam (DELEGAPPROVER1123): runs inside the approval_events rebuild, after the old table is dropped and before
+ *  the new one takes its name, so a test can fail the rebuild at its most dangerous point. */
+let approvalEventsRebuildHookForTest: (() => void) | null = null
+export function _setApprovalEventsRebuildHookForTest(fn: (() => void) | null): void { approvalEventsRebuildHookForTest = fn }
+
+/**
+ * DELEGAPPROVER1123: rebuilds approval_events so its CHECK accepts 'decided'. The whole rebuild (new table, copy, drop,
+ * rename, index) is ONE transaction (BEGIN IMMEDIATE ... COMMIT, ROLLBACK on any error): a failure or a crash midway
+ * leaves the original audit table and every row of it as they were, and the next start runs it again. Idempotent: a
+ * table that already accepts 'decided' (or a fresh one) is left alone. Throws after the rollback.
+ */
+function migrateApprovalEventsDecided(): void {
+  const aeSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='approval_events'").get() as { sql: string } | undefined
+  if (!aeSchema?.sql || aeSchema.sql.includes("'decided'")) return
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    db.exec(`
+      CREATE TABLE approval_events_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        approval_id TEXT NOT NULL,
+        event TEXT NOT NULL CHECK(event IN ('consumed','consume_refused','consumed_backfill','decided')),
+        reason TEXT,
+        actor TEXT,
+        ref TEXT,
+        created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+      )
+    `)
+    db.exec(`
+      INSERT INTO approval_events_new (id, approval_id, event, reason, actor, ref, created_at)
+        SELECT id, approval_id, event, reason, actor, ref, created_at FROM approval_events
+    `)
+    db.exec('DROP TABLE approval_events')
+    approvalEventsRebuildHookForTest?.()
+    db.exec('ALTER TABLE approval_events_new RENAME TO approval_events')
+    db.exec('CREATE INDEX IF NOT EXISTS idx_approval_events_approval ON approval_events(approval_id, created_at)')
+    db.exec('COMMIT')
+  } catch (err) {
+    if (db.inTransaction) db.exec('ROLLBACK')
+    throw err
+  }
+}
+
+const MEMORY_FTS_UPDATE_TRIGGER = `CREATE TRIGGER memories_au
+  AFTER UPDATE OF id, rowid, _rowid_, oid, content, keywords ON memories
+  WHEN new.id IS NOT old.id OR new.content IS NOT old.content OR new.keywords IS NOT old.keywords
+  BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords);
+    INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords);
+  END`
+
+// Called inside a write transaction so a concurrent writer always sees all three triggers.
+function ensureMemoryFts(): void {
+  const columns = db.pragma('table_info(memories_fts)') as { name: string }[]
+  const rebuild = !columns.some(column => column.name === 'keywords')
+  if (rebuild) {
+    db.exec(`
+      DROP TRIGGER IF EXISTS memories_ai;
+      DROP TRIGGER IF EXISTS memories_ad;
+      DROP TRIGGER IF EXISTS memories_au;
+      DROP TABLE IF EXISTS memories_fts;
+      CREATE VIRTUAL TABLE memories_fts USING fts5(content, keywords, content='memories', content_rowid='id');
+      INSERT INTO memories_fts(memories_fts) VALUES('rebuild');
+    `)
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+      INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords);
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+      INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords);
+    END;
+  `)
+  const updateTrigger = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'memories_au' AND type = 'trigger'")
+    .get() as { sql: string } | undefined
+  if (updateTrigger?.sql !== MEMORY_FTS_UPDATE_TRIGGER) {
+    db.exec('DROP TRIGGER IF EXISTS memories_au')
+    db.exec(MEMORY_FTS_UPDATE_TRIGGER)
+  }
+}
+
 export function initDatabase(dbPathOverride?: string): void {
-  embeddingCache.clear() // ids are per database: a re-init (tests, ':memory:') must not reuse vectors
+  clearMemoryCache() // IDs and cached listings belong to the previous database.
+  nextQueryEmbeddingAttempt = 0
   const useOverride = dbPathOverride !== undefined
   const isMemory = dbPathOverride === ':memory:'
   if (!useOverride) mkdirSync(STORE_DIR, { recursive: true })
@@ -242,31 +342,6 @@ export function initDatabase(dbPathOverride?: string): void {
       created_at INTEGER NOT NULL,
       accessed_at INTEGER NOT NULL
     )
-  `)
-
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-      content,
-      content='memories',
-      content_rowid='id'
-    )
-  `)
-
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-      INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
-    END
-  `)
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.id, old.content);
-    END
-  `)
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, content) VALUES('delete', old.id, old.content);
-      INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
-    END
   `)
 
   db.exec(`
@@ -423,6 +498,23 @@ export function initDatabase(dbPathOverride?: string): void {
   } catch {
     // column already exists
   }
+  // Migration: why a waiting card waits (wait reason). Added AFTER the testing
+  // migration above, which recreates the table from a fixed column list.
+  try {
+    db.exec('ALTER TABLE kanban_cards ADD COLUMN wait_kind TEXT')
+  } catch {
+    // column already exists
+  }
+  try {
+    db.exec('ALTER TABLE kanban_cards ADD COLUMN wait_note TEXT')
+  } catch {
+    // column already exists
+  }
+  try {
+    db.exec('ALTER TABLE kanban_cards ADD COLUMN wait_until INTEGER')
+  } catch {
+    // column already exists
+  }
   // Migration: add agent_id, category, auto_generated columns to memories
   try {
     db.exec("ALTER TABLE memories ADD COLUMN agent_id TEXT NOT NULL DEFAULT 'marveen'")
@@ -530,7 +622,7 @@ export function initDatabase(dbPathOverride?: string): void {
   // Rebuilds the table whenever its current schema doesn't include the
   // canonical CHECK -- covers both the legacy ('user_pref'...) and the
   // post-refactor-no-check states, and is idempotent on fresh DBs.
-  try {
+  db.transaction(() => {
     const current = db.prepare("SELECT sql FROM sqlite_master WHERE name='memories'").get() as { sql: string } | undefined
     const hasCanonicalCheck = !!current?.sql?.match(/CHECK\s*\(\s*category\s+IN\s*\(\s*'hot'\s*,\s*'warm'\s*,\s*'cold'\s*,\s*'shared'\s*\)\s*\)/i)
     if (current?.sql && !hasCanonicalCheck) {
@@ -572,39 +664,19 @@ export function initDatabase(dbPathOverride?: string): void {
         DROP TABLE memories;
         ALTER TABLE memories_new RENAME TO memories;
       `)
-      // Recreate FTS and triggers for new schema (now includes keywords)
-      db.exec(`DROP TABLE IF EXISTS memories_fts`)
-      db.exec(`CREATE VIRTUAL TABLE memories_fts USING fts5(content, keywords, content='memories', content_rowid='id')`)
-      db.exec(`DROP TRIGGER IF EXISTS memories_ai`)
-      db.exec(`DROP TRIGGER IF EXISTS memories_ad`)
-      db.exec(`DROP TRIGGER IF EXISTS memories_au`)
-      db.exec(`CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords); END`)
-      db.exec(`CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords); END`)
-      db.exec(`CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN INSERT INTO memories_fts(memories_fts, rowid, content, keywords) VALUES('delete', old.id, old.content, old.keywords); INSERT INTO memories_fts(rowid, content, keywords) VALUES (new.id, new.content, new.keywords); END`)
-      db.exec(`INSERT INTO memories_fts(memories_fts) VALUES('rebuild')`)
+      db.exec('DROP TABLE IF EXISTS memories_fts')
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_agent ON memories(agent_id, category)`)
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_agent_created ON memories(agent_id, created_at)`)
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_category_created ON memories(category, created_at)`)
       db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at)`)
+    } else {
+      const cols = db.pragma('table_info(memories)') as { name: string }[]
+      if (!cols.some(column => column.name === 'keywords')) db.exec('ALTER TABLE memories ADD COLUMN keywords TEXT')
     }
-  } catch (err) {
-    // Previously this silently swallowed every error which masked the
-    // CHECK-constraint drop that Bug #2 described. Log loudly instead so
-    // a broken migration is obvious in the dashboard log.
-    const msg = err instanceof Error ? err.message : String(err)
-    if (!/already exists/i.test(msg)) {
-      console.error('[db] memories migration failed:', msg)
-    }
-  }
+    ensureMemoryFts()
+  }).immediate()
 
-  // If the table already has the new schema but no keywords column (edge case)
-  try {
-    db.exec('ALTER TABLE memories ADD COLUMN keywords TEXT')
-  } catch {
-    // column already exists
-  }
-
-  // Migration: embedding column for vector search
+  // SQLite's TEXT affinity preserves BLOB bindings. Keep the legacy schema and JSON rows.
   try {
     db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT')
   } catch {
@@ -660,8 +732,7 @@ export function initDatabase(dbPathOverride?: string): void {
   // Stamp updated_at on CONTENT-shaped updates only. Maintenance writes
   // (salience decay, accessed_at bumps, embedding backfills) must NOT stamp,
   // or updated_at would degrade into "last decay time". A separate trigger
-  // rather than extending memories_au: that one is the FTS-sync contract and
-  // fires on every update by design.
+  // from memories_au, which only maintains the FTS index.
   // Recursion safety under PRAGMA recursive_triggers=ON: the inner UPDATE
   // changes updated_at, so the re-fired trigger fails the
   // `new.updated_at IS old.updated_at` guard and stops. A writer that sets
@@ -786,6 +857,33 @@ export function initDatabase(dbPathOverride?: string): void {
       created_at INTEGER NOT NULL
     )
   `)
+
+  // Always-On Memory Agent consolidation ledger (non-invasive: memories rows
+  // and FTS triggers stay untouched). One consolidation summarizes a batch of
+  // memories into a compact insight and cross-references between real ids.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_consolidations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id TEXT NOT NULL,
+      source_ids TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      insight TEXT NOT NULL,
+      connections TEXT NOT NULL DEFAULT '[]',
+      model TEXT,
+      insight_memory_id INTEGER,
+      created_at INTEGER NOT NULL
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_consolidations_agent_created ON memory_consolidations(agent_id, created_at DESC)`)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_consolidation_sources (
+      consolidation_id INTEGER NOT NULL,
+      memory_id INTEGER NOT NULL,
+      consolidated_at INTEGER NOT NULL,
+      PRIMARY KEY (consolidation_id, memory_id)
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_consolidation_sources_memory ON memory_consolidation_sources(memory_id)`)
 
   db.exec(`CREATE INDEX IF NOT EXISTS idx_kanban_status ON kanban_cards(status, archived_at)`)
 
@@ -1238,13 +1336,43 @@ export function initDatabase(dbPathOverride?: string): void {
   try { db.exec('ALTER TABLE agent_messages ADD COLUMN requeue_skipped_at INTEGER') } catch { /* exists */ }
   // REPLAYNOENVELOPE1114: set (together with requeued_at) only by requeueDeliveredOpenForAgent, when a row that
   // was delivered before is put back to pending after the recipient's session was restarted. The envelope reads it
-  // to say "this is a redelivery". It is the explicit flag on purpose: delivered_at cannot tell, because the pull
-  // path (claimPendingForAgent) overwrites delivered_at before it wraps. NULL for every other row.
+  // to say "this is a redelivery". It is the explicit flag on purpose: delivered_at cannot tell, because every
+  // delivery writes it anew (markMessageDelivered; on the main agent's pull acknowledgeInboxForAgent, after the
+  // wrap). A row reserved again after its lease lapsed is marked on the returned object only (reserveInboxForAgent),
+  // not in this column. NULL for every other row.
   try { db.exec('ALTER TABLE agent_messages ADD COLUMN redelivered_at INTEGER') } catch { /* exists */ }
   // UNBLOCKS925: the one named case besides STOP/urgent that may reach a busy pane. NULL for every older row and for
   // every row whose sender did not ask; the only stored value is 'unblocks' (src/web/unblocks-interrupt.ts). Unlike
   // urgent, the flag is the main agent's own explicit field on POST /api/messages, never inferred from the text.
   try { db.exec('ALTER TABLE agent_messages ADD COLUMN affects_current_work TEXT') } catch { /* exists */ }
+  // HMACINBOUND1125: the server's HMAC over the row's fields (src/inbound-sig.ts). NULL on every older row and on a
+  // row written while the key was missing; such a row never gets the owner's voice or a STOP/urgent/priority effect.
+  try { db.exec('ALTER TABLE agent_messages ADD COLUMN inbound_sig TEXT') } catch { /* exists */ }
+  // HMACINBOUND1125 (Dani 85038, 1): the delivery log of signed rows that speak with the owner's voice or carry a
+  // flag. A signed row verifies forever, so a delivered one put back to pending by a raw UPDATE would speak again;
+  // `delivered` counts the deliveries and `allowed` the ones the server granted (1, plus one per server re-queue,
+  // requeueDeliveredOpenForAgent). In SECURITY_TABLES (scripts/self-pace-gate.mjs), so no agent writes it.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS inbound_sig_log (
+      msg_id INTEGER PRIMARY KEY,
+      delivered INTEGER NOT NULL DEFAULT 0,
+      allowed INTEGER NOT NULL DEFAULT 1
+    )
+  `)
+  // Inbox delivery leases: a reservation of pending rows for one recipient, keyed by the SHA-256 of a
+  // random receipt the recipient acknowledges with. reserveInboxForAgent writes them, acknowledgeInboxForAgent
+  // consumes them. Only the lease lives here: the message row (payload, status, delivered_at, seen_at) is
+  // written when the acknowledgement arrives, never when the rows are reserved.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS inbox_delivery_leases (
+      message_id INTEGER PRIMARY KEY REFERENCES agent_messages(id) ON DELETE CASCADE,
+      recipient TEXT NOT NULL,
+      receipt_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      attempt INTEGER NOT NULL DEFAULT 1
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_delivery_leases_recipient ON inbox_delivery_leases(recipient, receipt_hash)`)
 
   // INVARIANT: a row that says 'delivered' must carry a delivered_at.
   //
@@ -1513,6 +1641,45 @@ export function initDatabase(dbPathOverride?: string): void {
   `)
   db.exec(`CREATE INDEX IF NOT EXISTS idx_team_notes_active ON team_notes(deleted_at, due_date)`)
 
+  // --- Promises (promise log v1) ---
+  // A promise an agent recorded EXPLICITLY through POST /api/promises (never one
+  // inferred from a message). The reader and writer of these rows is
+  // src/promises.ts; the schema lives here because initDatabase() is the one
+  // place every table is created, with the same idempotent CREATE IF NOT EXISTS
+  // as its neighbours: a restart, or a second startup on the same file, finds
+  // the table and changes nothing (no ALTER, no backfill, no user_version bump).
+  //
+  //   agent       the promising agent (authenticated caller; the only one who may close the row)
+  //   to_whom     an opaque label (a person, a group, an agent): never a delivery address
+  //   what        the promised work
+  //   due_at      deadline, UTC Unix seconds
+  //   card_id     loose kanban reference; NULL when there is none. Deliberately
+  //               NOT a foreign key: the promise must survive its card being
+  //               archived or deleted, and may name a card that does not exist yet
+  //   status      open -> done | withdrawn, once; a closed row is never reopened
+  //   close_reason  required on closure
+  //   nudged_at / escalated_at  the two internal reminder markers (sweepPromises):
+  //               SQL NULL until that event has been queued, then the sweep's `now`
+  //
+  // idx_promises_status_due serves the once-a-minute sweep (status = 'open' AND due_at <= now).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS promises (
+      id TEXT PRIMARY KEY,
+      agent TEXT NOT NULL,
+      to_whom TEXT NOT NULL,
+      what TEXT NOT NULL,
+      due_at INTEGER NOT NULL,
+      card_id TEXT,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','done','withdrawn')),
+      close_reason TEXT,
+      nudged_at INTEGER,
+      escalated_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_promises_status_due ON promises(status, due_at)`)
+
   // --- Idea Comments ---
   db.exec(`
     CREATE TABLE IF NOT EXISTS idea_comments (
@@ -1603,6 +1770,32 @@ export function initDatabase(dbPathOverride?: string): void {
   `)
   db.exec(`CREATE INDEX IF NOT EXISTS idx_config_change_log_key ON config_change_log(key, created_at)`)
 
+  // --- Action log (#2838) ---
+  // Append-only, typed record of what was DONE (a schedule changed, main moved), written by the system of record
+  // (the route that made the change, a reflog sweep), not by an agent's tool hook. No code path updates or deletes a
+  // row and no purge touches it. keys is a JSON object of lookup keys (schedule, sha, ...). dedup is NULL for a live
+  // write; a sweep that may see the same event twice sets it, and the unique index makes the second insert a no-op.
+  // agent_id is attribution, not identity: for a schedule row it is actorOf() in routes/schedules.ts, i.e. the
+  // SELF-ASSERTED X-Agent-Id on the shared token (routes/types.ts), else the session user, else the auth kind.
+  // Coverage: for schedule changes, only the schedule routes (and the approval path through applyScheduleUpdate)
+  // write rows, so a missing row does not prove nothing changed. Not recorded: the rotation heartbeat's own task
+  // (claude-rotation-heartbeat.ts), default-task seeding and its decline (agent-scaffold.ts,
+  // scripts/lib/seed-refresh.sh), a once task switching itself off (schedule-runner.ts), a fleet-transfer import,
+  // schedule-registry-cli unregister, and hand edits.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS action_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      agent_id TEXT,
+      keys TEXT NOT NULL DEFAULT '{}',
+      summary TEXT NOT NULL,
+      dedup TEXT
+    )
+  `)
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_action_log_ts ON action_log(created_at)`)
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_action_log_dedup ON action_log(dedup)`)
+
   // --- Support access (SUPPORTKULCS1109, PR1b 2b-2) ---
   // One row per enabling of support standby (terv-v7 3.7). Never a token, a code
   // or an address: the grant id, the consent the owner gave, the key names.
@@ -1621,6 +1814,12 @@ export function initDatabase(dbPathOverride?: string): void {
       revoked_via TEXT CHECK (revoked_via IS NULL OR revoked_via IN ('button', 'command', 'external', 'replaced', 'security_reset', 'password_change', 'user_delete', 'tampered'))
     )
   `)
+  // Which text the owner agreed to: the sha256 of that version's approved text (RUFLOIDEAS1115, Samu 79440).
+  // NULL on the rows written before this column, and for a version without an approved text.
+  // And in which language the owner saw it ('hu' or 'en'; Mira 79456): the sha256 is of that language's text.
+  const consentCols = (db.prepare('PRAGMA table_info(support_consents)').all() as { name: string }[]).map((c) => c.name)
+  if (!consentCols.includes('consent_sha256')) db.exec('ALTER TABLE support_consents ADD COLUMN consent_sha256 TEXT')
+  if (!consentCols.includes('consent_lang')) db.exec("ALTER TABLE support_consents ADD COLUMN consent_lang TEXT CHECK (consent_lang IS NULL OR consent_lang IN ('hu', 'en'))")
   // The support password bucket (Dani 78357, Q4): one row, the state as JSON, kept over a restart.
   db.exec(`
     CREATE TABLE IF NOT EXISTS support_password_state (
@@ -1728,6 +1927,28 @@ export function initDatabase(dbPathOverride?: string): void {
     )
   `)
   db.exec(`CREATE INDEX IF NOT EXISTS idx_vault_ssh_servers_name ON vault_ssh_servers(name)`)
+
+  // --- Vault web logins (VAULTLOGIN1112) ---
+  // The password lives in the AES-256-GCM vault as web-login-<id>; this row holds only what is not secret. An empty
+  // allowed_agents list ('[]', the default) means no agent may log in with it. locked_at is set after a wrong password
+  // or an unknown outcome after the submit, and cleared only by the owner (the unlock route).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS vault_web_logins (
+      id TEXT PRIMARY KEY,
+      origin TEXT NOT NULL,
+      username TEXT NOT NULL,
+      login_url TEXT,
+      user_selector TEXT,
+      pass_selector TEXT,
+      allowed_agents TEXT NOT NULL DEFAULT '[]',
+      locked_at INTEGER,
+      last_result TEXT,
+      last_attempt_at INTEGER,
+      last_agent TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  `)
   // Migrations for installs that ran earlier schema versions. MUST run before
   // the ssh_key_id index below: on an install where vault_ssh_servers already
   // existed (pre-dating this column), CREATE TABLE IF NOT EXISTS above is a
@@ -1743,6 +1964,16 @@ export function initDatabase(dbPathOverride?: string): void {
   try { db.exec('ALTER TABLE vault_ssh_servers DROP COLUMN key_expires_at') } catch { /* column absent or SQLite pre-3.35 */ }
   try { db.exec('ALTER TABLE vault_ssh_servers ADD COLUMN ssh_key_id TEXT REFERENCES vault_ssh_keys(id)') } catch { /* already exists */ }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_vault_ssh_servers_key ON vault_ssh_servers(ssh_key_id)`)
+  // An optional third field of a web login (a company id, Partslink24): where to type it and a short label. The value
+  // is a vault secret (web-login-<id>.extra), never a column. Added after the table shipped, so ALTER on old installs.
+  try { db.exec('ALTER TABLE vault_web_logins ADD COLUMN extra_selector TEXT') } catch { /* already exists */ }
+  try { db.exec('ALTER TABLE vault_web_logins ADD COLUMN extra_label TEXT') } catch { /* already exists */ }
+  // VAULTSTARTURL1209: an optional start URL that may be on another origin (an OIDC login reached through the app's own
+  // redirect). Only the filler's first navigation uses it; the password is still typed only on the entry's origin.
+  try { db.exec('ALTER TABLE vault_web_logins ADD COLUMN start_url TEXT') } catch { /* already exists */ }
+  // VAULTFALSESUCCESS1211: why the last submitted attempt was not a success (a short code the owner reads on a locked
+  // entry). Never page text, a URL or a value.
+  try { db.exec('ALTER TABLE vault_web_logins ADD COLUMN last_reason TEXT') } catch { /* already exists */ }
 
   // --- Approvals (HITL) ---
   db.exec(`
@@ -1770,6 +2001,14 @@ export function initDatabase(dbPathOverride?: string): void {
   // authorize two sends.
   try { db.exec('ALTER TABLE approvals ADD COLUMN content_hash TEXT') } catch { /* already exists */ }
   try { db.exec('ALTER TABLE approvals ADD COLUMN consumed_at INTEGER') } catch { /* already exists */ }
+  // a PROVIDER-INDEPENDENT delivery marker. Until this column
+  // existed the only record that an approval request had actually reached the
+  // owner was a log line ('approval owner notification sent'), and the
+  // telegram_message_id that stands in for it is filled on the Telegram branch
+  // only. On any other channel a DELIVERED request, a FAILED one and an EXPIRED
+  // one read the same from the row. notified_at is written by whichever channel
+  // layer succeeded, so it stays true across providers.
+  try { db.exec('ALTER TABLE approvals ADD COLUMN notified_at INTEGER') } catch { /* already exists */ }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_approvals_hash ON approvals(content_hash)`)
   // f2c5edb0: the gate only sees a send it can read in the command text, so a
   // letter sent by a script (ssh + a mailer run on another host) never flipped
@@ -1819,10 +2058,139 @@ export function initDatabase(dbPathOverride?: string): void {
     'decided_by_ts TEXT', 'binding TEXT', 'notice_ts TEXT',
     // APPROVALTAGEN1108: the language the post was made in (its words decide); NULL = hu, as every older row.
     'lang TEXT',
+    // AGENTCREATEPR3-1119: the content hash of a hash-bound request (agent_create) the post showed; the reply decides
+    // against it. NULL for every other category and every older row (they bind the posted text only).
+    'content_hash TEXT',
   ]) {
     try { db.exec(`ALTER TABLE approval_slack_posts ADD COLUMN ${col}`) } catch { /* already exists */ }
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_slack_posts_decided_by ON approval_slack_posts(channel, decided_by_ts) WHERE decided_by_ts IS NOT NULL')
+  // TEAMSAPPROVECARD1118: the Teams approval card the SERVER posted for one request (web/approval-teams-card.ts).
+  // conversation_id + activity_id name the posted card, so a click counts only on that card; owner_aad is a snapshot of
+  // TEAMS_OWNER_AAD_OBJECT_ID at posting; content_hash is the request's anchor the card showed; nonce_sha256 is the hash
+  // of the one-time value only the card carries. decided_at closes the row once; decided_activity_id / decided_by_aad
+  // are the audit of the click that decided (the request itself gets resolved_by = 'teams_card').
+  // AGENTCREATEPR2-1119: the stored spec behind an agent_create approval. spec_json is the canonical JSON the owner was
+  // shown (the text is rendered from it) and content_hash its sha256, equal to the approvals row's. The consumer stamps
+  // consumed_at in the same transaction as the approval's consume, then the outcome. A security table.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_create_specs (
+      approval_id TEXT PRIMARY KEY,
+      spec_json TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      requested_at INTEGER NOT NULL,
+      consumed_at INTEGER,
+      created_agent TEXT,
+      outcome TEXT,
+      outcome_at INTEGER
+    )
+  `)
+  // SCHEDPROPOSAL1126: the stored proposal behind a schedule_change approval (schedule-change-approval.ts). spec_json is
+  // the canonical {task, base_hash, changes} the owner was shown, content_hash its sha256 (equal to the approvals row's),
+  // base_hash the task's registry hash when it was filed. A security table, like agent_create_specs.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schedule_change_specs (
+      approval_id TEXT PRIMARY KEY,
+      task_name TEXT NOT NULL,
+      spec_json TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      base_hash TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      consumed_at INTEGER,
+      outcome TEXT,
+      outcome_at INTEGER
+    )
+  `)
+  // VOICEACTION1204: the stored text behind a voice_action approval (voice-action-approval.ts). spec_json is the
+  // canonical {text, requested_by, conv_ref?} the owner was shown, content_hash its sha256 (equal to the approvals
+  // row's). The consumer stamps consumed_at in the same transaction as the approval's consume, then the outcome. A
+  // security table, like agent_create_specs.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS voice_action_specs (
+      approval_id TEXT PRIMARY KEY,
+      spec_json TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      consumed_at INTEGER,
+      outcome TEXT,
+      outcome_at INTEGER
+    )
+  `)
+  // A security table: the db-write-gate denies an agent's write on it, like approvals.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_teams_cards (
+      approval_id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      activity_id TEXT NOT NULL,
+      owner_aad TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      nonce_sha256 TEXT NOT NULL,
+      card_sha256 TEXT NOT NULL,
+      lang TEXT NOT NULL,
+      posted_at INTEGER NOT NULL,
+      decided_at INTEGER,
+      decision TEXT,
+      decided_activity_id TEXT,
+      decided_by_aad TEXT
+    )
+  `)
+  // AGENTCREATEPR3-1119: an approval posted to the owner's Gromzo app through mxd's decisions verbs. mxd_hash is the hash
+  // mxd computed over the posted row (the one its consume is spent against); spec_hash is the approval's content hash the
+  // posted row showed (the core decides against it, never the approval's current hash). state: pending (waiting for the owner's
+  // answer), consuming (the answer was approve and mxd's consume is under way), done, failed. A security table.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_gromzo_posts (
+      approval_id TEXT PRIMARY KEY,
+      mxd_hash TEXT NOT NULL,
+      spec_hash TEXT NOT NULL,
+      state TEXT NOT NULL,
+      posted_at INTEGER NOT NULL,
+      updated_at INTEGER,
+      note TEXT
+    )
+  `)
+  // APPROVALTGBOT1128: an agent_create approval the server posted with the SEPARATE approval bot (not the main bot, whose
+  // updates belong to the channel plugin) into the owner's private Telegram chat, with two inline buttons. chat_id and
+  // message_id name the posted message, so a click counts only on it; owner_user_id is a snapshot of
+  // APPROVAL_TELEGRAM_OWNER_ID at posting; bot_id the bot that posted it; text_sha256 is over the text Telegram returned
+  // for the posted message (a click on an edited message is refused); content_hash is the approval's anchor the post
+  // showed; approve_nonce_sha256 / reject_nonce_sha256 the hashes of the two buttons' one-time values (separate, so a
+  // reject click never yields an approve value); markup_sha256 the hash of the inline keyboard Telegram returned (a
+  // click on a message whose buttons were swapped is refused, edit_date or not). decided_at closes the row once;
+  // decided_by_update is the Telegram update that decided (unique: one click, one decision). A security table.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_telegram_posts (
+      approval_id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      message_id INTEGER NOT NULL,
+      bot_id TEXT NOT NULL,
+      owner_user_id TEXT NOT NULL,
+      text_sha256 TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      approve_nonce_sha256 TEXT NOT NULL,
+      reject_nonce_sha256 TEXT NOT NULL,
+      markup_sha256 TEXT NOT NULL,
+      lang TEXT NOT NULL,
+      posted_at INTEGER NOT NULL,
+      decided_at INTEGER,
+      decision TEXT,
+      decided_by_update INTEGER
+    )
+  `)
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_telegram_posts_message ON approval_telegram_posts(bot_id, chat_id, message_id)')
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_telegram_posts_update ON approval_telegram_posts(bot_id, decided_by_update) WHERE decided_by_update IS NOT NULL')
+  // APPROVALTGBOT1128: the approval bot's getUpdates offset, per bot (a token for another bot starts from its own
+  // offset), so an update is read once across restarts. A security table with the posts.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approval_telegram_state (
+      bot_id TEXT PRIMARY KEY,
+      next_offset INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  `)
   // Every consume call leaves a row here, the refused ones too: a second send
   // attempt on a used approval is exactly the event worth seeing afterwards.
   // consumed_backfill is for a one-off data fix of rows a past send never
@@ -1831,13 +2199,20 @@ export function initDatabase(dbPathOverride?: string): void {
     CREATE TABLE IF NOT EXISTS approval_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       approval_id TEXT NOT NULL,
-      event TEXT NOT NULL CHECK(event IN ('consumed','consume_refused','consumed_backfill')),
+      event TEXT NOT NULL CHECK(event IN ('consumed','consume_refused','consumed_backfill','decided')),
       reason TEXT,
       actor TEXT,
       ref TEXT,
       created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
     )
   `)
+  // DELEGAPPROVER1123: 'decided' is an approver's decision (who, on which scope, on which content hash). SQLite cannot
+  // alter a CHECK, so a table created before it is rebuilt once, rows and ids kept (migrateApprovalEventsDecided).
+  try {
+    migrateApprovalEventsDecided()
+  } catch (err) {
+    logger.warn({ err }, 'approval_events decided-event migration failed and was rolled back -- continuing')
+  }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_approval_events_approval ON approval_events(approval_id, created_at)`)
 
   // --- Control-bot custom commands (CMD920 3.12) ---
@@ -1892,6 +2267,33 @@ export function initDatabase(dbPathOverride?: string): void {
       disabled INTEGER NOT NULL DEFAULT 0
     )
   `)
+  // DOCKERHTTPS1119: whether the login's TOTP second factor is on. The secret lives in store/.dashboard-totp.json
+  // (0600); this flag is the record that it EXISTS, in a table the agent DB-write gate protects, so deleting or
+  // emptying that file cannot turn the second factor off: the login fails closed (503) instead.
+  const dashUserCols = (db.prepare('PRAGMA table_info(dashboard_users)').all() as { name: string }[]).map((c) => c.name)
+  if (!dashUserCols.includes('totp_enabled')) db.exec('ALTER TABLE dashboard_users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0')
+  // DELEGAPPROVER1123: the login's role. 'owner' is every login that existed before (the column's default), and every
+  // login created the old ways (POST /api/auth/users, the dashboard-user CLI). 'approver' is a human the owner lets
+  // decide approval requests within approver_scopes, and nothing else: it is never the owner (routes/auth.ts
+  // mayActAsOwner refuses it), it signs in only with TOTP, and its session is fenced to the approval routes
+  // (approver-gate.ts).
+  if (!dashUserCols.includes('role')) {
+    db.exec("ALTER TABLE dashboard_users ADD COLUMN role TEXT NOT NULL DEFAULT 'owner' CHECK(role IN ('owner','approver'))")
+  }
+  // DELEGAPPROVER1123: what an approver may decide: one row per (login, category, agent), agent '*' for every agent.
+  // Only the owner writes it (routes/auth.ts /api/auth/approvers); a removed row is gone (the approver's sessions go
+  // with it, auth-sessions.ts revokeAllForUser), so a live scope is simply an existing row.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS approver_scopes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      category TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      created_by TEXT,
+      UNIQUE(user_id, category, agent)
+    )
+  `)
   // Browser login sessions. NOT named `sessions` -- that table already maps
   // Telegram chats to Claude session ids. Only sha256(session_id) is stored, so
   // a DB leak does not hand out live sessions. Rows survive dashboard restarts;
@@ -1933,6 +2335,11 @@ export function initDatabase(dbPathOverride?: string): void {
   // DASHOPERATOR1005: what a key may reach. 'full' = every existing key and the
   // default, so this column changes nothing until an 'operator' key is minted.
   try { db.exec(`ALTER TABLE device_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'`) } catch { /* column already exists */ }
+  // FIGURAKULCS1125: a 'companion' key's own limits. companion_recipients is a JSON array of agent ids the key may send
+  // to (null = the main agent only); bound_ip the one source address it is accepted from (null = any, the default).
+  // Null on every other key, so these change nothing until a companion key is minted.
+  try { db.exec(`ALTER TABLE device_keys ADD COLUMN companion_recipients TEXT`) } catch { /* column already exists */ }
+  try { db.exec(`ALTER TABLE device_keys ADD COLUMN bound_ip TEXT`) } catch { /* column already exists */ }
 
   // --- OTel Distributed Tracing (card def5a189) ---
   // SQLite-native span store. No external OTel SDK: spans are written via
@@ -1998,6 +2405,22 @@ function migrateTaskRunsFromJson(): void {
     tx(arr)
     try { renameSync(legacyPath, `${legacyPath}.migrated`) } catch { /* fine */ }
   } catch { /* corrupt file, skip */ }
+}
+
+/** How long an inbox reservation (reserveInboxForAgent) holds its rows before they may be reserved again. */
+export const INBOX_DELIVERY_LEASE_SECONDS = 30
+
+/** A reserved inbox: the rows to hand to the recipient now, and the receipt it acknowledges with (null when
+ *  nothing was reserved). The rows stay 'pending' until acknowledgeInboxForAgent. */
+export interface InboxReservation {
+  messages: AgentMessage[]
+  receipt: string | null
+}
+
+const RECEIPT_HASH_RE = /^[0-9a-f]{64}$/
+
+function inboxReceiptHash(receipt: string): string {
+  return createHash('sha256').update(receipt, 'utf8').digest('hex')
 }
 
 export function getDb(): Database.Database {
@@ -2082,16 +2505,22 @@ export interface DashboardUser {
   created_at: number
   updated_at: number
   disabled: number
+  /** DOCKERHTTPS1119: 1 while the TOTP second factor is on (the secret itself is in store/.dashboard-totp.json). */
+  totp_enabled: number
+  /** DELEGAPPROVER1123: 'owner' (every login before it, and the default) or 'approver'. */
+  role: DashboardUserRole
 }
 
-export type DashboardUserPublic = Omit<DashboardUser, 'password_hash'>
+export type DashboardUserRole = 'owner' | 'approver'
 
-export function createDashboardUser(username: string, passwordHash: string): DashboardUser {
+export type DashboardUserPublic = Omit<DashboardUser, 'password_hash' | 'totp_enabled'>
+
+export function createDashboardUser(username: string, passwordHash: string, role: DashboardUserRole = 'owner'): DashboardUser {
   const now = Math.floor(Date.now() / 1000)
   const info = db
-    .prepare('INSERT INTO dashboard_users (username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)')
-    .run(username, passwordHash, now, now)
-  return { id: Number(info.lastInsertRowid), username, password_hash: passwordHash, created_at: now, updated_at: now, disabled: 0 }
+    .prepare('INSERT INTO dashboard_users (username, password_hash, created_at, updated_at, role) VALUES (?, ?, ?, ?, ?)')
+    .run(username, passwordHash, now, now, role)
+  return { id: Number(info.lastInsertRowid), username, password_hash: passwordHash, created_at: now, updated_at: now, disabled: 0, totp_enabled: 0, role }
 }
 
 export function getDashboardUser(username: string): DashboardUser | undefined {
@@ -2102,7 +2531,7 @@ export function getDashboardUser(username: string): DashboardUser | undefined {
 
 export function listDashboardUsers(): DashboardUserPublic[] {
   return db
-    .prepare('SELECT id, username, created_at, updated_at, disabled FROM dashboard_users ORDER BY username COLLATE NOCASE')
+    .prepare('SELECT id, username, created_at, updated_at, disabled, role FROM dashboard_users ORDER BY username COLLATE NOCASE')
     .all() as DashboardUserPublic[]
 }
 
@@ -2117,6 +2546,52 @@ export function countDashboardUsers(includeDisabled = false): number {
 export function updateDashboardUserPassword(userId: number, passwordHash: string): void {
   db.prepare('UPDATE dashboard_users SET password_hash = ?, updated_at = ? WHERE id = ?')
     .run(passwordHash, Math.floor(Date.now() / 1000), userId)
+}
+
+/** DOCKERHTTPS1119: the record that the TOTP second factor is on for this user (see dashboard-totp.ts). */
+export function setDashboardUserTotpEnabled(userId: number, enabled: boolean): void {
+  db.prepare('UPDATE dashboard_users SET totp_enabled = ?, updated_at = ? WHERE id = ?')
+    .run(enabled ? 1 : 0, Math.floor(Date.now() / 1000), userId)
+}
+
+/** DELEGAPPROVER1123: the role of a session's login, read on every request that carries a session cookie (so a role or
+ *  a disable takes effect at once). undefined when the login row is gone. */
+export function getDashboardUserAccess(userId: number): Pick<DashboardUser, 'role' | 'disabled' | 'totp_enabled'> | undefined {
+  return db.prepare('SELECT role, disabled, totp_enabled FROM dashboard_users WHERE id = ?').get(userId) as
+    Pick<DashboardUser, 'role' | 'disabled' | 'totp_enabled'> | undefined
+}
+
+/** DELEGAPPROVER1123: turn an approver login off (the caller revokes its sessions in the same step). */
+export function disableApproverUser(userId: number): boolean {
+  return db.prepare("UPDATE dashboard_users SET disabled = 1, updated_at = ? WHERE id = ? AND role = 'approver'")
+    .run(Math.floor(Date.now() / 1000), userId).changes > 0
+}
+
+export interface ApproverScope {
+  id: number
+  user_id: number
+  category: string
+  /** The requesting agent's id, or '*' for every agent. */
+  agent: string
+  created_at: number
+  created_by: string | null
+}
+
+export function listApproverScopes(userId?: number): ApproverScope[] {
+  return (userId === undefined
+    ? db.prepare('SELECT * FROM approver_scopes ORDER BY user_id, category, agent').all()
+    : db.prepare('SELECT * FROM approver_scopes WHERE user_id = ? ORDER BY category, agent').all(userId)) as ApproverScope[]
+}
+
+/** Adds a scope; false when the same (login, category, agent) row already exists. */
+export function addApproverScope(userId: number, category: string, agent: string, createdBy: string | null): boolean {
+  return db.prepare('INSERT OR IGNORE INTO approver_scopes (user_id, category, agent, created_at, created_by) VALUES (?, ?, ?, ?, ?)')
+    .run(userId, category, agent, Math.floor(Date.now() / 1000), createdBy).changes > 0
+}
+
+export function removeApproverScope(userId: number, category: string, agent: string): boolean {
+  return db.prepare('DELETE FROM approver_scopes WHERE user_id = ? AND category = ? AND agent = ?')
+    .run(userId, category, agent).changes > 0
 }
 
 export function deleteDashboardUser(username: string): boolean {
@@ -2139,7 +2614,7 @@ export interface Memory {
   category: string  // 'hot' | 'warm' | 'cold' | 'shared'
   auto_generated: number
   keywords: string | null
-  embedding: string | null
+  embedding: string | Buffer | null
   /** Unix seconds when the author took it back; null while it stands. */
   retracted_at?: number | null
   /** Comma-separated ids this row replaced (and retracted); null when none. */
@@ -2165,17 +2640,222 @@ export function saveMemory(
   // The row now lands in the owner's list, so a cached copy of that list is stale.
   memoryCacheInvalidate(agentId)
 
-  // Fire-and-forget embedding, same as saveAgentMemory. Without this the rows
-  // written through THIS path stayed unvectorised for good: the nightly daily
-  // log digest (memory.ts, "[Napi naplo ...]") is saved here, so every night
-  // one memory was missing from semantic search until the Dream Engine
-  // backfilled it by hand.
-  generateEmbedding(content).then(emb => {
-    if (emb) {
-      db.prepare('UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ?').run(JSON.stringify(emb), embedIdentity(), id, content, null)
-      forgetCachedEmbedding(id)
+  scheduleEmbedding(id, content, undefined)
+}
+
+export interface MemoryConsolidationConnection {
+  from_id: number
+  to_id: number
+  relationship: string
+}
+
+export interface MemoryConsolidationRow {
+  id: number
+  agent_id: string
+  source_ids: number[]
+  summary: string
+  insight: string
+  connections: MemoryConsolidationConnection[]
+  model: string | null
+  insight_memory_id: number | null
+  created_at: number
+}
+
+export interface MemoryConsolidationEdge {
+  id: number
+  relationship: string
+  consolidation_id: number
+}
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed as T[] : []
+  } catch {
+    return []
+  }
+}
+
+export function getUnconsolidatedMemories(agentId?: string, limit = 20): Memory[] {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit) || 20, 100))
+  const params: unknown[] = []
+  let agentClause = ''
+  if (agentId) {
+    agentClause = ' AND agent_id = ?'
+    params.push(agentId)
+  }
+  params.push(safeLimit)
+  return db.prepare(
+    `SELECT ${MEMORY_SELECT_COLS} FROM memories
+     WHERE retracted_at IS NULL
+       AND content NOT LIKE '[Napi naplo %'
+       AND (topic_key IS NULL OR topic_key NOT LIKE 'consolidation:%')
+       AND id NOT IN (SELECT memory_id FROM memory_consolidation_sources)${agentClause}
+     ORDER BY created_at ASC, id ASC
+     LIMIT ?`,
+  ).all(...params) as Memory[]
+}
+
+export function countUnconsolidatedMemories(agentId?: string): number {
+  const params: unknown[] = []
+  let agentClause = ''
+  if (agentId) {
+    agentClause = ' AND agent_id = ?'
+    params.push(agentId)
+  }
+  const row = db.prepare(
+    `SELECT COUNT(*) AS c FROM memories
+     WHERE retracted_at IS NULL
+       AND content NOT LIKE '[Napi naplo %'
+       AND (topic_key IS NULL OR topic_key NOT LIKE 'consolidation:%')
+       AND id NOT IN (SELECT memory_id FROM memory_consolidation_sources)${agentClause}`,
+  ).get(...params) as { c: number }
+  return row?.c ?? 0
+}
+
+export function listUnconsolidatedAgents(minCount: number): Array<{ agent_id: string; count: number }> {
+  const floor = Math.max(1, Math.floor(minCount) || 1)
+  return db.prepare(
+    `SELECT agent_id, COUNT(*) AS count FROM memories
+     WHERE retracted_at IS NULL
+       AND content NOT LIKE '[Napi naplo %'
+       AND (topic_key IS NULL OR topic_key NOT LIKE 'consolidation:%')
+       AND id NOT IN (SELECT memory_id FROM memory_consolidation_sources)
+     GROUP BY agent_id
+     HAVING COUNT(*) >= ?
+     ORDER BY count DESC, agent_id ASC`,
+  ).all(floor) as Array<{ agent_id: string; count: number }>
+}
+
+export function saveConsolidatedInsightMemory(
+  agentId: string,
+  content: string,
+  topicKey: string,
+): number {
+  const now = Math.floor(Date.now() / 1000)
+  const info = db.prepare(
+    `INSERT INTO memories (chat_id, topic_key, content, sector, salience, created_at, accessed_at, agent_id, category, auto_generated)
+     VALUES ('consolidation', ?, ?, 'semantic', 1.0, ?, ?, ?, 'warm', 1)`,
+  ).run(topicKey, content, now, now, agentId)
+  const id = Number(info.lastInsertRowid)
+  memoryCacheInvalidate(agentId)
+  scheduleEmbedding(id, content, undefined)
+  return id
+}
+
+export function saveMemoryConsolidation(input: {
+  agent_id: string
+  source_ids: number[]
+  summary: string
+  insight: string
+  connections: MemoryConsolidationConnection[]
+  model: string | null
+  insight_memory_id: number | null
+  created_at?: number
+}): MemoryConsolidationRow {
+  const createdAt = input.created_at ?? Math.floor(Date.now() / 1000)
+  const uniqueIds = [...new Set(input.source_ids.filter((id) => Number.isSafeInteger(id) && id > 0))]
+  const tx = db.transaction(() => {
+    const info = db.prepare(
+      `INSERT INTO memory_consolidations (agent_id, source_ids, summary, insight, connections, model, insight_memory_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.agent_id,
+      JSON.stringify(uniqueIds),
+      input.summary,
+      input.insight,
+      JSON.stringify(input.connections),
+      input.model,
+      input.insight_memory_id,
+      createdAt,
+    )
+    const consolidationId = Number(info.lastInsertRowid)
+    const insertSource = db.prepare(
+      'INSERT OR IGNORE INTO memory_consolidation_sources (consolidation_id, memory_id, consolidated_at) VALUES (?, ?, ?)',
+    )
+    for (const memId of uniqueIds) {
+      insertSource.run(consolidationId, memId, createdAt)
     }
-  }).catch(() => {})
+    return consolidationId
+  })
+  const id = tx()
+  return {
+    id,
+    agent_id: input.agent_id,
+    source_ids: uniqueIds,
+    summary: input.summary,
+    insight: input.insight,
+    connections: input.connections,
+    model: input.model,
+    insight_memory_id: input.insight_memory_id,
+    created_at: createdAt,
+  }
+}
+
+export function listMemoryConsolidations(agentId?: string, limit = 50): MemoryConsolidationRow[] {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit) || 50, 200))
+  const params: unknown[] = []
+  let agentClause = ''
+  if (agentId) {
+    agentClause = ' WHERE agent_id = ?'
+    params.push(agentId)
+  }
+  params.push(safeLimit)
+  const rows = db.prepare(
+    `SELECT id, agent_id, source_ids, summary, insight, connections, model, insight_memory_id, created_at
+     FROM memory_consolidations${agentClause}
+     ORDER BY created_at DESC, id DESC
+     LIMIT ?`,
+  ).all(...params) as Array<{
+    id: number
+    agent_id: string
+    source_ids: string
+    summary: string
+    insight: string
+    connections: string
+    model: string | null
+    insight_memory_id: number | null
+    created_at: number
+  }>
+  return rows.map((r) => ({
+    ...r,
+    source_ids: parseJsonArray<number>(r.source_ids).filter((id) => Number.isSafeInteger(id) && id > 0),
+    connections: parseJsonArray<MemoryConsolidationConnection>(r.connections),
+  }))
+}
+
+export function getConsolidationEdgesForMemoryIds(ids: number[]): Map<number, MemoryConsolidationEdge[]> {
+  const out = new Map<number, MemoryConsolidationEdge[]>()
+  const wanted = new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))
+  if (wanted.size === 0) return out
+  const rows = db.prepare(
+    `SELECT id, connections FROM memory_consolidations ORDER BY created_at DESC, id DESC LIMIT 200`,
+  ).all() as Array<{ id: number; connections: string }>
+  const seenPairs = new Set<string>()
+  const pushEdge = (fromId: number, toId: number, relationship: string, consolidationId: number) => {
+    const key = `${fromId}:${toId}`
+    if (seenPairs.has(key)) return
+    seenPairs.add(key)
+    const list = out.get(fromId) ?? []
+    list.push({ id: toId, relationship, consolidation_id: consolidationId })
+    out.set(fromId, list)
+  }
+  for (const row of rows) {
+    const connections = parseJsonArray<MemoryConsolidationConnection>(row.connections)
+    for (const conn of connections) {
+      const fromId = Number(conn?.from_id)
+      const toId = Number(conn?.to_id)
+      if (!Number.isSafeInteger(fromId) || !Number.isSafeInteger(toId) || fromId <= 0 || toId <= 0 || fromId === toId) {
+        continue
+      }
+      if (!wanted.has(fromId) && !wanted.has(toId)) continue
+      const rel = typeof conn?.relationship === 'string' ? conn.relationship.slice(0, 120) : ''
+      if (wanted.has(fromId)) pushEdge(fromId, toId, rel, row.id)
+      if (wanted.has(toId)) pushEdge(toId, fromId, rel, row.id)
+    }
+  }
+  return out
 }
 
 // Build a safe FTS5 MATCH expression from a free-form user query.
@@ -2353,9 +3033,12 @@ function withoutRank<T extends { rank: number }>(rows: T[]): Omit<T, 'rank'>[] {
   return rows.map(({ rank: _rank, ...rest }) => rest)
 }
 
+// MEMCHATID1123: no chat_id filter. One install has one owner and one memory store; the column carried whatever
+// chat id the WRITER had (the API and the daily-log mirror ALLOWED_CHAT_ID, the nightly digest the resolved owner
+// chat), so a filter on one of them hid the other's rows, and every row written before a change of ALLOWED_CHAT_ID.
+// The writers and the column are unchanged.
 export function searchMemories(
   query: string,
-  chatId: string,
   limit = 3,
   allowRelaxed = true,
   category?: string,
@@ -2370,10 +3053,10 @@ export function searchMemories(
       db.prepare(
         `SELECT ${MEMORY_SELECT_COLS_M}, f.rank AS rank FROM memories m
          JOIN memories_fts f ON m.id = f.rowid
-         WHERE f.memories_fts MATCH ? AND m.chat_id = ?${category ? ' AND m.category = ?' : ''} AND m.retracted_at IS NULL${dt.sql}
+         WHERE f.memories_fts MATCH ?${category ? ' AND m.category = ?' : ''} AND m.retracted_at IS NULL${dt.sql}
          ORDER BY rank
          LIMIT ?`
-      ).all(terms, chatId, ...(category ? [category] : []), ...dt.params, limit * RECENCY_OVERSAMPLE) as (Memory & { rank: number })[]
+      ).all(terms, ...(category ? [category] : []), ...dt.params, limit * RECENCY_OVERSAMPLE) as (Memory & { rank: number })[]
       , allowRelaxed)
     if (trace) trace.relaxed = relaxed
     return withoutRank(reRankByRecency(rows, limit)) as Memory[]
@@ -2471,7 +3154,8 @@ export function decayMemories(): void {
 // staleBefore (card ca046c9a, #570): only rows whose LAST WRITE
 // (updated_at, or created_at when it was never updated) is older than this
 // unix time -- the "hot for a week and nobody touched it" view.
-export function getMemoriesForChat(chatId: string, limit = 10, offset = 0, category?: string, range?: TsRange, staleBefore?: number): Memory[] {
+// MEMCHATID1123: every row of the store, no chat_id filter (see searchMemories).
+export function getMemoriesForChat(limit = 10, offset = 0, category?: string, range?: TsRange, staleBefore?: number): Memory[] {
   // id DESC tie-break (#947): accessed_at has 1-second granularity, so a bulk
   // import leaves hundreds of rows sharing one value; without a stable
   // secondary sort SQLite may order the ties differently between queries, and
@@ -2488,8 +3172,8 @@ export function getMemoriesForChat(chatId: string, limit = 10, offset = 0, categ
   const dt = tsClause('created_at', range)
   const stale = staleBefore !== undefined ? ' AND COALESCE(updated_at, created_at) < ?' : ''
   return db
-    .prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE chat_id = ?${category ? ' AND category = ?' : ''} AND retracted_at IS NULL${dt.sql}${stale} ORDER BY accessed_at DESC, id DESC LIMIT ? OFFSET ?`)
-    .all(chatId, ...(category ? [category] : []), ...dt.params, ...(staleBefore !== undefined ? [staleBefore] : []), limit, offset) as Memory[]
+    .prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE retracted_at IS NULL${category ? ' AND category = ?' : ''}${dt.sql}${stale} ORDER BY accessed_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(...(category ? [category] : []), ...dt.params, ...(staleBefore !== undefined ? [staleBefore] : []), limit, offset) as Memory[]
 }
 
 // --- In-process memory cache (TTL-based) ---
@@ -2535,7 +3219,7 @@ function memoryCacheInvalidate(agentId: string): void {
 /** Exposed for tests and diagnostics only. */
 export function clearMemoryCache(): void {
   memoryCache.clear()
-  embeddingCache.clear()
+  clearEmbeddingCache()
 }
 
 /** Exposed for tests only. */
@@ -2555,7 +3239,7 @@ export function saveAgentMemory(
   // A new 'shared' row joins EVERY agent's list, not just the author's, so
   // evicting the author alone would leave every other agent serving a list
   // that is missing it. Same call the update path makes, for the same reason.
-  if (category === 'shared') clearMemoryCache()
+  if (category === 'shared') memoryCache.clear()
   else memoryCacheInvalidate(agentId)
 
   scheduleEmbedding(id, content, keywords)
@@ -2581,14 +3265,27 @@ function insertMemoryRow(
   return Number(info.lastInsertRowid)
 }
 
-// Fire-and-forget: generate the embedding asynchronously. A backend that is
-// down leaves the column NULL and the existing backfill picks the row up later.
+function storeEmbedding(
+  connection: Database.Database, identity: string, id: number, content: string, keywords: string | null, vector: number[],
+): boolean {
+  if (db !== connection) return false
+  const blob = Buffer.allocUnsafe(vector.length * 4)
+  for (let i = 0; i < vector.length; i++) {
+    if (!Number.isFinite(Math.fround(vector[i]))) return false
+    blob.writeFloatLE(vector[i], i * 4)
+  }
+  const stored = connection.prepare(
+    'UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ? AND retracted_at IS NULL',
+  ).run(blob, identity, id, content, keywords).changes > 0
+  if (stored) forgetCachedEmbedding(id)
+  return stored
+}
+
+// Fire-and-forget. A failed request leaves the row for backfill.
 function scheduleEmbedding(id: number, content: string, keywords: string | undefined): void {
-  generateEmbedding(content + (keywords ? ' ' + keywords : '')).then(emb => {
-    if (emb) {
-      db.prepare('UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ?').run(JSON.stringify(emb), embedIdentity(), id, content, keywords ?? null)
-      forgetCachedEmbedding(id)
-    }
+  const connection = db
+  generateEmbedding(content + (keywords ? ' ' + keywords : '')).then(embedding => {
+    if (embedding) storeEmbedding(connection, embedIdentity(), id, content, keywords ?? null, embedding)
   }).catch(() => {})
 }
 
@@ -2742,7 +3439,7 @@ export function deleteMemoryById(id: number): boolean {
   })()
   forgetCachedEmbedding(id)
   // A shared row is listed for every agent, so evicting one owner is not enough.
-  if (before.category === 'shared') clearMemoryCache()
+  if (before.category === 'shared') memoryCache.clear()
   else if (before.agent_id) memoryCacheInvalidate(before.agent_id)
   return true
 }
@@ -2766,8 +3463,9 @@ export function retractMemory(id: number, agentId: string): RetractOutcome {
   const row = db.prepare('SELECT agent_id, category, retracted_at FROM memories WHERE id = ?').get(id) as
     { agent_id: string; category: string; retracted_at: number | null } | undefined
   if (done.changes === 1) {
+    forgetCachedEmbedding(id)
     // Listings are cached; a retracted row must leave them now, not after the TTL.
-    if (row?.category === 'shared') clearMemoryCache()
+    if (row?.category === 'shared') memoryCache.clear()
     else memoryCacheInvalidate(agentId)
     return 'retracted'
   }
@@ -2855,8 +3553,9 @@ export function updateMemory(id: number, content: string, category?: string, age
   // live and stay correct, while hybridSearch keeps fusing the stale vector's
   // ranking in. Dropping it to NULL hands the row back to backfillEmbeddings,
   // which processes exactly `WHERE embedding IS NULL` and is therefore
-  // idempotent and resumable. Deliberately NOT regenerating here: that would
-  // put a synchronous Ollama call in the path of a DB write.
+  // idempotent and resumable. Deliberately NOT regenerating synchronously here:
+  // that would put an Ollama call in the path of a DB write. The asynchronous
+  // re-embed after the write (REEMBEDONUPDATE1117, below) fills it in.
   //
   // The trigger is the embedded TEXT changing, which is content AND keywords:
   // both saveAgentMemory and backfillEmbeddings embed `content + ' ' + keywords`,
@@ -2867,7 +3566,8 @@ export function updateMemory(id: number, content: string, category?: string, age
   // resends the unchanged body on a category-only edit), so presence alone says
   // nothing about a change.
   const keywordsChanged = keywords !== undefined && (before?.keywords ?? null) !== keywords
-  if (before && (before.content !== content || keywordsChanged)) {
+  const embeddedTextChanged = !!before && (before.content !== content || keywordsChanged)
+  if (embeddedTextChanged) {
     sets.push('embedding = NULL')
     sets.push('embedding_model = NULL')
   }
@@ -2886,16 +3586,61 @@ export function updateMemory(id: number, content: string, category?: string, age
     if (before?.category === 'shared' || category === 'shared') {
       // A shared row is listed for every agent, so evicting one owner is not
       // enough. Same blunt call the DELETE route makes, for the same reason.
-      clearMemoryCache()
+      memoryCache.clear()
     } else {
       if (before?.agent_id) memoryCacheInvalidate(before.agent_id)
       if (agentId && agentId !== before?.agent_id) memoryCacheInvalidate(agentId)
+    }
+    // REEMBEDONUPDATE1117: re-embed the new text right away, fire-and-forget,
+    // the same way saveAgentMemory does. Without this the row stayed NULL until
+    // the next backfill (the nightly Dream Engine round), so for up to a day
+    // the vector half of hybrid search could not see a freshly edited memory.
+    // It stays off the write path: scheduleEmbedding never blocks, a backend
+    // outage just leaves the NULL for backfill as before, and its UPDATE is
+    // guarded by `content = ? AND keywords IS ?`, so a slow reply for text
+    // that has been edited again in the meantime is discarded, not stored.
+    if (embeddedTextChanged) {
+      forgetCachedEmbedding(id)
+      scheduleEmbedding(id, content, keywords !== undefined ? keywords : (before?.keywords ?? undefined))
     }
   }
   return changed
 }
 
 // --- Daily logs ---
+
+/**
+ * The install's calendar day (APP_TZ) as YYYY-MM-DD, for `at` (unix seconds) or
+ * now. en-CA formats that way.
+ */
+export function dailyLogToday(at?: number): string {
+  // Budapest calendar day, not UTC -- otherwise an entry written 00:00-02:00
+  // local time lands on the previous day and the "ma" recall query misses it.
+  const when = at === undefined ? new Date() : new Date(at * 1000)
+  return when.toLocaleDateString('en-CA', { timeZone: APP_TZ })
+}
+
+/**
+ * Validate a backfill date. Returns the date, or an error string.
+ *
+ * Rejecting is the point. The route used to take only `content` and
+ * always stamped today, so a caller passing `date` for a past day got
+ * `{"ok":true}` and an entry filed under the wrong day -- and every later
+ * "is the log missing?" check still reported that day as empty. The content was
+ * there; the measurement looked elsewhere. A silent fallback to today would
+ * reproduce exactly that, so an unusable date is a 400, never a default.
+ */
+export function validateDailyLogDate(date: string): { date: string } | { error: string } {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: 'date must be YYYY-MM-DD' }
+  // Catches 2026-02-31 and friends: Date normalises them to another day, so a
+  // round-trip that changes the string means the date never existed.
+  const parsed = new Date(`${date}T00:00:00Z`)
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    return { error: `not a real date: ${date}` }
+  }
+  if (date > dailyLogToday()) return { error: `date is in the future: ${date}` }
+  return { date }
+}
 
 // Tier of the searchable copy of a log entry: cold, so the hot list (the
 // "what is in flight right now" list) does not fill up with diary lines that
@@ -2906,15 +3651,27 @@ const DAILY_LOG_MIRROR_CATEGORY = 'cold'
  * Text and keywords of the memories row that mirrors one daily-log entry:
  * `[Napló ÉÉÉÉ-HH-NN ÓÓ:PP] <text>`. The date is the log row's own date; the
  * clock time is the entry's created_at in the install zone.
+ *
+ * With `backfilled` (an entry the caller filed under an earlier day than the
+ * one it is written on) the label is `[Napló ÉÉÉÉ-HH-NN] <text>`, without a
+ * clock time: the write time belongs to another day, and next to the filed day
+ * it would claim a time the entry was never written at. It is an explicit flag,
+ * not derived from date vs created_at, because older rows can differ there for
+ * other reasons (a UTC-era date, a write across midnight) and their mirrors
+ * carry the clock time.
  */
-export function dailyLogMirrorText(date: string, createdAt: number, text: string): { content: string; keywords: string } {
+export function dailyLogMirrorText(
+  date: string, createdAt: number, text: string, opts: { backfilled?: boolean } = {},
+): { content: string; keywords: string } {
+  const keywords = `napi-naplo, ${date}`
+  if (opts.backfilled === true) return { content: `[Napló ${date}] ${text}`, keywords }
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: APP_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(new Date(createdAt * 1000))
   const get = (t: string) => parts.find(p => p.type === t)?.value ?? '00'
   return {
     content: `[Napló ${date} ${get('hour')}:${get('minute')}] ${text}`,
-    keywords: `napi-naplo, ${date}`,
+    keywords,
   }
 }
 
@@ -2924,21 +3681,28 @@ export function dailyLogMirrorText(date: string, createdAt: number, text: string
  * findable by the memory search the moment this returns (FTS comes from the
  * memories_ai trigger; the embedding follows asynchronously). Any DB error
  * rolls BOTH rows back and throws. Content-filter decisions are the caller's:
- * a refused entry is simply appended with `mirror: false`.
+ * a refused entry is simply appended with `mirror: false`. With `date` the
+ * entry is filed under that day (validated by the caller with
+ * validateDailyLogDate) instead of today. Returns the day it filed under.
+ *
+ * The mirror row's created_at is the write time, also for a backfilled entry,
+ * so the memory search date filter (a created_at range) finds a backfilled
+ * entry under the day it was written; the label and the keyword carry the
+ * filed day.
  */
 export function appendDailyLog(
   agentId: string,
   content: string,
-  opts: { mirror?: boolean } = {},
-): { id: number; memoryId: number | null } {
+  opts: { mirror?: boolean; date?: string } = {},
+): { id: number; memoryId: number | null; date: string } {
   const now = Math.floor(Date.now() / 1000)
-  // Budapest calendar day, not UTC -- otherwise an entry written 00:00-02:00
-  // local time lands on the previous day and the "ma" recall query misses it.
-  // en-CA formats as YYYY-MM-DD.
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: APP_TZ })
-  const mirror = opts.mirror === true ? dailyLogMirrorText(today, now, content) : null
+  // Today is taken from the same `now` as created_at, so an entry written at
+  // midnight cannot be filed under one day and stamped on the next.
+  const day = opts.date ?? dailyLogToday(now)
+  const backfilled = day !== dailyLogToday(now)
+  const mirror = opts.mirror === true ? dailyLogMirrorText(day, now, content, { backfilled }) : null
   const result = db.transaction((): { id: number; memoryId: number | null } => {
-    const info = db.prepare('INSERT INTO daily_logs (agent_id, date, content, created_at) VALUES (?, ?, ?, ?)').run(agentId, today, content, now)
+    const info = db.prepare('INSERT INTO daily_logs (agent_id, date, content, created_at) VALUES (?, ?, ?, ?)').run(agentId, day, content, now)
     const id = Number(info.lastInsertRowid)
     if (!mirror) return { id, memoryId: null }
     const memoryId = insertMemoryRow(agentId, mirror.content, DAILY_LOG_MIRROR_CATEGORY, mirror.keywords, true, 'episodic', now)
@@ -2949,7 +3713,7 @@ export function appendDailyLog(
     memoryCacheInvalidate(agentId)
     scheduleEmbedding(result.memoryId, mirror.content, mirror.keywords)
   }
-  return result
+  return { ...result, date: day }
 }
 
 export interface DailyLogBackfillResult {
@@ -2981,12 +3745,15 @@ function findUnlinkedMirror(
   taken: Set<number>,
   linkTable: boolean,
 ): number | null {
-  const m = dailyLogMirrorText(row.date, row.created_at, row.content)
+  // Either label form: a mirror written by the route for a backfilled entry
+  // has no clock time (see dailyLogMirrorText), every other one has.
+  const clocked = dailyLogMirrorText(row.date, row.created_at, row.content).content
+  const bare = dailyLogMirrorText(row.date, row.created_at, row.content, { backfilled: true }).content
   const cands = handle.prepare(
-    `SELECT id FROM memories WHERE agent_id = ? AND content = ? AND created_at = ?${linkTable
+    `SELECT id FROM memories WHERE agent_id = ? AND content IN (?, ?) AND created_at = ?${linkTable
       ? ' AND NOT EXISTS (SELECT 1 FROM daily_log_memory k WHERE k.memory_id = memories.id)'
       : ''} ORDER BY id`
-  ).all(row.agent_id, m.content, row.created_at) as { id: number }[]
+  ).all(row.agent_id, clocked, bare, row.created_at) as { id: number }[]
   const hit = cands.find(c => !taken.has(c.id))
   return hit ? hit.id : null
 }
@@ -3036,7 +3803,7 @@ export function backfillDailyLogMemories(opts: { apply: boolean; reject?: (conte
       logger.warn({ err: (err as Error)?.message, dailyLogId: row.id }, 'daily-log backfill: mirror insert failed')
     }
   }
-  if (result.created > 0) clearMemoryCache()
+  if (result.created > 0) memoryCache.clear()
   return result
 }
 
@@ -3372,6 +4139,11 @@ export interface KanbanCard {
   claimed_by?: string | null
   claimed_at?: number | null
   claim_expires_at?: number | null
+  // Why a waiting card waits (set with the move to waiting or PUT /wait, cleared
+  // when the card leaves waiting). wait_until is unix seconds, kind 'date' only.
+  wait_kind?: 'owner' | 'external' | 'card' | 'date' | null
+  wait_note?: string | null
+  wait_until?: number | null
 }
 
 // A card as referenced FROM another card (blocker links). Deliberately narrow:
@@ -3413,11 +4185,27 @@ export interface KanbanComment {
 export function sweepArchivedKanbanCards(): number {
   const archiveDays = Number(getEffectiveSettingValue('KANBAN_ARCHIVE_DONE_DAYS'))
   const archiveCutoff = Math.floor(Date.now() / 1000) - archiveDays * 86400
-  const res = db.prepare(
-    "UPDATE kanban_cards SET archived_at = ? WHERE status = 'done' AND archived_at IS NULL AND updated_at < ?"
-  ).run(Math.floor(Date.now() / 1000), archiveCutoff)
-  return res.changes
+  const now = Math.floor(Date.now() / 1000)
+  // KANBANARCHIVEACTOR1122: one field row per swept card, actor KANBAN_SWEEP_ACTOR, so a card that left
+  // the board on its own is told apart from one an agent or a person archived.
+  return db.transaction(() => {
+    const ids = (db.prepare(
+      "SELECT id FROM kanban_cards WHERE status = 'done' AND archived_at IS NULL AND updated_at < ?"
+    ).all(archiveCutoff) as { id: string }[]).map(r => r.id)
+    const update = db.prepare('UPDATE kanban_cards SET archived_at = ? WHERE id = ? AND archived_at IS NULL')
+    let n = 0
+    for (const id of ids) {
+      if (update.run(now, id).changes > 0) {
+        recordArchivedAtChange(id, null, now, KANBAN_SWEEP_ACTOR, now)
+        n++
+      }
+    }
+    return n
+  })()
 }
+
+/** The actor of the done-card sweep's archive rows (KANBANARCHIVEACTOR1122). */
+export const KANBAN_SWEEP_ACTOR = 'system:auto-archive'
 
 // last_status_at: when the card LAST CHANGED COLUMN, not when its row was
 // last touched. These are not the same thing, and the difference is a real
@@ -3758,7 +4546,10 @@ export const KANBAN_WRITABLE_FIELDS = [
 // (card f6fba9ec). An audit asking "when did the deadline move, and who moved
 // it" could not be answered: kanban_card_events holds status transitions only,
 // and updated_at moves on any write. Status keeps its own table.
-export const KANBAN_AUDITED_FIELDS = ['due_date', 'assignee', 'priority'] as const
+// KANBANARCHIVEACTOR1122: archived_at joins the set, so an archive or unarchive through a PUT is a row too, with
+// the actor, like the dedicated archive / unarchive functions and the done-card sweep below (#3036 review note 2:
+// "an archive leaves no trace of who did it").
+export const KANBAN_AUDITED_FIELDS = ['due_date', 'assignee', 'priority', 'archived_at'] as const
 
 // dispatched_at guards ONE in_progress spell (one activation -> one wake-up
 // message), it is not a permanent tombstone. The rule every status path shares
@@ -3776,6 +4567,23 @@ export type KanbanCardWriteResult =
   | { ok: true; version: number }
   | { ok: false; reason: 'not_found' }
   | { ok: false; reason: 'stale'; current_version: number }
+
+// A wait reason only describes the current waiting spell: a real transition out
+// of the waiting column clears it (and the owner label it put on), a reorder
+// inside the column or a write that leaves status alone keeps it. Both status
+// paths (moveKanbanCard and the whole-card updateKanbanCard) go through these
+// two helpers, so neither can forget half of the clear.
+function kanbanLeavesWaiting(prev: string | null | undefined, next: string | null | undefined): boolean {
+  return prev === 'waiting' && next != null && next !== 'waiting'
+}
+
+function clearKanbanWaitReasonOnLeave(id: string, prevWaitKind: string | null | undefined): void {
+  db.prepare('UPDATE kanban_cards SET wait_kind=NULL, wait_note=NULL, wait_until=NULL WHERE id=?').run(id)
+  if (prevWaitKind === 'owner') {
+    const ownerLabel = findKanbanOwnerWaitLabel()
+    if (ownerLabel) removeLabelFromCard(id, ownerLabel.id)
+  }
+}
 
 // The boolean form for callers that make no claim about what they read: true when
 // the card exists (written or a no-op), false when it does not.
@@ -3852,6 +4660,9 @@ export function writeKanbanCard(
     if (changed && kanbanWriteClearsDispatch(f.status)) {
       db.prepare('UPDATE kanban_cards SET dispatched_at=NULL WHERE id=?').run(id)
     }
+    // Same rule as moveKanbanCard: the whole-card PUT changes status too, and a
+    // card it takes out of waiting must not keep the old reason or the owner label.
+    if (changed && kanbanLeavesWaiting(card.status, f.status)) clearKanbanWaitReasonOnLeave(id, card.wait_kind)
     if (changed) {
       touchAncestorChain(f.parent_id, now, id)
       // Re-parenting is activity on BOTH threads: the old one lost a card, the new one gained it.
@@ -3928,8 +4739,8 @@ export function moveKanbanCard(
   // parent_id comes along in the same read: the ancestor chain has to be stamped too, and this
   // path (drag / status change) is the most common subcard event there is -- an subcard moved to
   // done. Leaving it out would make the false alarm rarer instead of gone.
-  const row = db.prepare('SELECT status, parent_id FROM kanban_cards WHERE id=?').get(id) as
-    { status: string; parent_id: string | null } | undefined
+  const row = db.prepare('SELECT status, parent_id, wait_kind FROM kanban_cards WHERE id=?').get(id) as
+    { status: string; parent_id: string | null; wait_kind: string | null } | undefined
   const prev = row?.status
   // dispatched_at: nothing used to clear it, so a card pulled to in_progress and
   // put BACK burned its dispatch forever: the board showed it alive while the
@@ -3942,6 +4753,7 @@ export function moveKanbanCard(
   // writer. A false return then means "missing card" OR "status mismatch"; the
   // caller tells them apart with a follow-up read (see the /move route).
   //
+  const leavesWaiting = kanbanLeavesWaiting(prev, status)
   // ONE TRANSACTION for the move and the row it owes, as in updateKanbanCard (card f6fba9ec, X16): the UPDATE, the
   // ancestor stamps and the status event either all happen or none does, so a row insert that throws cannot leave a
   // card moved with no row saying who moved it.
@@ -3959,6 +4771,7 @@ export function moveKanbanCard(
       ? db.prepare(`UPDATE kanban_cards ${setClause} WHERE id=?`).run(...setArgs, id)
       : db.prepare(`UPDATE kanban_cards ${setClause} WHERE id=? AND status=?`).run(...setArgs, id, expected)
     ).changes > 0
+    if (changed && leavesWaiting) clearKanbanWaitReasonOnLeave(id, row?.wait_kind)
     if (changed) touchAncestorChain(row?.parent_id, now, id)
     // With the guard, a successful UPDATE proves the status WAS `expected` at
     // the write, which is a stronger fact than the read above.
@@ -3979,14 +4792,40 @@ export function markKanbanCardDispatched(id: string): boolean {
   return db.prepare('UPDATE kanban_cards SET dispatched_at=? WHERE id=?').run(now, id).changes > 0
 }
 
-export function archiveKanbanCard(id: string): boolean {
-  const now = Math.floor(Date.now() / 1000)
-  return db.prepare('UPDATE kanban_cards SET archived_at=?, updated_at=? WHERE id=?').run(now, now, id).changes > 0
+// KANBANARCHIVEACTOR1122: an archive, an unarchive and the done-card sweep each write one
+// kanban_card_field_events row (field 'archived_at', old and new value as text, the actor), in the same
+// transaction as the update. Before this the row only got a timestamp: who took a card off the board was
+// not recorded anywhere (#3036 review note 2). Same table and shape as the PUT's field rows, so the
+// /field-events route and every reader of it see archive history with no change on their side.
+function recordArchivedAtChange(id: string, before: number | null, after: number | null, actor: string | null, now: number): void {
+  const b = before == null ? null : String(before)
+  const a = after == null ? null : String(after)
+  if (b === a) return
+  db.prepare(
+    'INSERT INTO kanban_card_field_events (card_id, field, old_value, new_value, actor, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(id, 'archived_at', b, a, actor, now)
 }
 
-export function unarchiveKanbanCard(id: string): boolean {
+export function archiveKanbanCard(id: string, actor?: string | null): boolean {
   const now = Math.floor(Date.now() / 1000)
-  return db.prepare('UPDATE kanban_cards SET archived_at=NULL, updated_at=? WHERE id=? AND archived_at IS NOT NULL').run(now, id).changes > 0
+  return db.transaction(() => {
+    const row = db.prepare('SELECT archived_at FROM kanban_cards WHERE id=?').get(id) as { archived_at: number | null } | undefined
+    if (!row) return false
+    const ok = db.prepare('UPDATE kanban_cards SET archived_at=?, updated_at=? WHERE id=?').run(now, now, id).changes > 0
+    if (ok) recordArchivedAtChange(id, row.archived_at, now, actor ?? null, now)
+    return ok
+  })()
+}
+
+export function unarchiveKanbanCard(id: string, actor?: string | null): boolean {
+  const now = Math.floor(Date.now() / 1000)
+  return db.transaction(() => {
+    const row = db.prepare('SELECT archived_at FROM kanban_cards WHERE id=?').get(id) as { archived_at: number | null } | undefined
+    if (!row) return false
+    const ok = db.prepare('UPDATE kanban_cards SET archived_at=NULL, updated_at=? WHERE id=? AND archived_at IS NOT NULL').run(now, id).changes > 0
+    if (ok) recordArchivedAtChange(id, row.archived_at, null, actor ?? null, now)
+    return ok
+  })()
 }
 
 export interface ArchivedKanbanCard {
@@ -4337,6 +5176,51 @@ export function getLabelsForAllCards(): Map<string, Label[]> {
     else map.set(card_id, [label])
   }
   return map
+}
+
+// === Wait reason ===
+// Why a card in the waiting column waits: on the owner, on an external party
+// (named in the note), on another card (stored as a blocker link) or until a date.
+// The "owner" kind is the same concept as the owner strip's "Rád vár" label, so
+// setting it puts that label on the card and clearing it takes the label off.
+
+export const KANBAN_OWNER_WAIT_LABEL = 'Rád vár'
+
+// The wait-reason shape and its validator live in board-text.ts (pure, no database): the fleet import runs the
+// same rules, and several tests mock this module with a fixed export list (FLEETIMPORTBIDI1203).
+export { validateKanbanWaitReason, type KanbanWaitReason, type KanbanWaitReasonValidation } from './board-text.js'
+
+// Matched by name with accents and case folded, like the owner strip does.
+function normalizeKanbanLabelName(value: unknown): string {
+  return String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase()
+}
+
+function findKanbanOwnerWaitLabel(): Label | undefined {
+  const want = normalizeKanbanLabelName(KANBAN_OWNER_WAIT_LABEL)
+  return listLabels().find((label) => normalizeKanbanLabelName(label.name) === want)
+}
+
+export function setKanbanWaitReason(id: string, reason: KanbanWaitReason | null): void {
+  const card = getKanbanCard(id)
+  if (!card) throw new Error('Kártya nem található')
+
+  db.transaction(() => {
+    // A fresh install has no "Rád vár" label: create it on first use rather than
+    // refuse the "owner" kind.
+    let ownerLabel = findKanbanOwnerWaitLabel()
+    if (!ownerLabel && reason?.kind === 'owner') {
+      ownerLabel = createLabel({ id: randomUUID().slice(0, 8), name: KANBAN_OWNER_WAIT_LABEL, color: KANBAN_LABEL_COLORS[0] })
+    }
+    db.prepare('UPDATE kanban_cards SET wait_kind=?, wait_note=?, wait_until=? WHERE id=?').run(
+      reason?.kind ?? null,
+      reason?.note ?? null,
+      reason?.kind === 'date' ? reason.until ?? null : null,
+      id,
+    )
+    if (card.wait_kind === 'owner' && reason?.kind !== 'owner' && ownerLabel) removeLabelFromCard(id, ownerLabel.id)
+    if (reason?.kind === 'owner' && ownerLabel) addLabelToCard(id, ownerLabel.id)
+    if (reason?.kind === 'card' && reason.blockerId) addCardBlocker(id, reason.blockerId)
+  })()
 }
 
 // === Card blockers ===
@@ -5108,6 +5992,8 @@ export interface AgentMessage {
   // REPLAYNOENVELOPE1114: when requeueDeliveredOpenForAgent put this delivered row back to pending (see the
   // migration). Optional in the type for the same reason as urgent; null on every row it did not touch.
   redelivered_at?: number | null
+  // HMACINBOUND1125: the server's signature (src/inbound-sig.ts), null on an unsigned row.
+  inbound_sig?: string | null
 }
 
 export function createAgentMessage(
@@ -5130,11 +6016,25 @@ export function createAgentMessage(
   const priority: 0 | 1 = opts?.priority === 1 ? 1 : 0
   const remoteRef = opts?.remoteRef ?? null
   const affectsCurrentWork = opts?.affectsCurrentWork ?? null
-  const info = db.prepare(
-    'INSERT INTO agent_messages (from_agent, to_agent, content, status, created_at, origin_note, trace_id, span_id, parent_span_id, urgent, stop_authorized, priority, remote_ref, affects_current_work) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-  ).run(from, to, content, 'pending', now, originNote ?? null, traceCtx?.trace_id ?? null, traceCtx?.span_id ?? null, traceCtx?.parent_span_id ?? null, urgent, stopAuthorized, priority, remoteRef, affectsCurrentWork)
+  // HMACINBOUND1125: insert and sign in one transaction; the signature covers the id, which exists only after the
+  // insert. The dashboard creates the key at boot; this creates it too when missing (this process is the server). A
+  // store that cannot hold it leaves the row unsigned: delivered as an ordinary, untrusted row.
+  const key = ensureInboundSigKey()
+  let inboundSig: string | null = null
+  const id = db.transaction(() => {
+    const info = db.prepare(
+      'INSERT INTO agent_messages (from_agent, to_agent, content, status, created_at, origin_note, trace_id, span_id, parent_span_id, urgent, stop_authorized, priority, remote_ref, affects_current_work) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(from, to, content, 'pending', now, originNote ?? null, traceCtx?.trace_id ?? null, traceCtx?.span_id ?? null, traceCtx?.parent_span_id ?? null, urgent, stopAuthorized, priority, remoteRef, affectsCurrentWork)
+    const newId = Number(info.lastInsertRowid)
+    if (key) {
+      inboundSig = signRow({ id: newId, from_agent: from, to_agent: to, content, created_at: now, stop_authorized: stopAuthorized, urgent, priority, affects_current_work: affectsCurrentWork }, key)
+      db.prepare('UPDATE agent_messages SET inbound_sig = ? WHERE id = ?').run(inboundSig, newId)
+    }
+    return newId
+  })()
+  if (!key) logger.warn({ id, from, to }, 'agent message written unsigned: the inbound signature key is missing (store/.inbound-sig-key)')
   return {
-    id: Number(info.lastInsertRowid),
+    id,
     from_agent: from, to_agent: to, content, status: 'pending',
     result: null, created_at: now, delivered_at: null, seen_at: null, completed_at: null,
     origin_note: originNote ?? null,
@@ -5147,6 +6047,7 @@ export function createAgentMessage(
     remote_ref: remoteRef,
     affects_current_work: affectsCurrentWork,
     redelivered_at: null,
+    inbound_sig: inboundSig,
   }
 }
 
@@ -5177,12 +6078,53 @@ export function getMessageStatus(id: number): string | null {
 // it stored: review point 1, a priority only reorders peer traffic), a granted peer high, the rest.
 export function getPendingMessages(toAgent?: string): AgentMessage[] {
   const rank = deliveryRankSql()
-  if (toAgent) {
-    return db.prepare(`SELECT * FROM agent_messages WHERE status = 'pending' AND to_agent = ? ORDER BY ${rank.sql} DESC, created_at ASC, id ASC`)
+  const rows = toAgent
+    ? db.prepare(`SELECT * FROM agent_messages WHERE status = 'pending' AND to_agent = ? ORDER BY ${rank.sql} DESC, created_at ASC, id ASC`)
       .all(toAgent, ...rank.params) as AgentMessage[]
-  }
-  return db.prepare(`SELECT * FROM agent_messages WHERE status = 'pending' ORDER BY ${rank.sql} DESC, created_at ASC, id ASC`)
-    .all(...rank.params) as AgentMessage[]
+    : db.prepare(`SELECT * FROM agent_messages WHERE status = 'pending' ORDER BY ${rank.sql} DESC, created_at ASC, id ASC`)
+      .all(...rank.params) as AgentMessage[]
+  return withTrustedFlags(rows)
+}
+
+// HMACINBOUND1125: the delivery log (inbound_sig_log). True when this row's deliveries already used up what the
+// server granted: a delivered signed row that was put back to pending without a server re-queue.
+export function signedRowReplayed(id: number): boolean {
+  const r = db.prepare('SELECT delivered, allowed FROM inbound_sig_log WHERE msg_id = ?').get(id) as { delivered: number; allowed: number } | undefined
+  return r !== undefined && r.delivered >= r.allowed
+}
+
+// HMACINBOUND1125 (Dani, #3117 review 2): true when a signed row was DELIVERED more often than the server allowed: a
+// delivered row put back to pending by a raw UPDATE and delivered again. A row's first, legitimate delivery leaves
+// delivered = allowed, so this is `>`, not the `>=` signedRowReplayed uses before a delivery.
+export function signedRowOverDelivered(id: number): boolean {
+  const r = db.prepare('SELECT delivered, allowed FROM inbound_sig_log WHERE msg_id = ?').get(id) as { delivered: number; allowed: number } | undefined
+  return r !== undefined && r.delivered > r.allowed
+}
+
+// HMACINBOUND1125: count one delivery of a signed row. markMessageDelivered, closeMessagesWithoutDelivery and
+// acknowledgeInboxForAgent (the drain-inbox ACK) count their own deliveries, so since the reserve/ack drain nothing
+// in src/ calls this one. It stays for a caller of the legacy claimPendingForAgent (no production caller either):
+// such a caller counts each row here AFTER it classified the claimed rows, or the classification would read every
+// claimed row as a replay.
+export function recordSignedDelivery(id: number): void {
+  recordSignedDeliveryIfSigned(id)
+}
+
+// HMACINBOUND1125: the flags that change delivery (STOP, urgent, priority, unblock) count only on a row the server
+// signed and that is not a replay. Applied where the queue is READ, so no caller of these readers can act on a
+// forged flag. The row keeps every other field; a neutralized row no longer verifies, which is right: it is not a
+// row the server wrote. The order is restored afterwards, because the SQL ranked the rows by the raw flags.
+function withTrustedFlags(rows: AgentMessage[]): AgentMessage[] {
+  let changed = false
+  const out = rows.map((m) => {
+    const flagged = (m.stop_authorized ?? 0) !== 0 || (m.urgent ?? 0) !== 0 || (m.priority ?? 0) !== 0 || m.affects_current_work != null
+    if (!flagged) return m
+    if (rowSigOk(m) && !signedRowReplayed(m.id)) return m
+    changed = true
+    logger.warn({ id: m.id, from: m.from_agent, to: m.to_agent, signed: m.inbound_sig != null }, 'agent message flags ignored: the row is not server-signed or is a replay (HMACINBOUND1125)')
+    return { ...m, stop_authorized: 0, urgent: 0, priority: 0 as const, affects_current_work: null }
+  })
+  return changed ? out.sort(compareDeliveryOrder) : out
 }
 
 // Card ad771121 (K3): the high rows one sender got accepted for one recipient since `sinceSec`. Keyed
@@ -5195,6 +6137,74 @@ export function countHighForPairSince(from: string, to: string, sinceSec: number
   // urgent = 0: an urgent row never spends the pair's high budget (it is above high by its own column).
   return (db.prepare('SELECT count(*) AS n FROM agent_messages WHERE from_agent = ? AND to_agent = ? AND created_at >= ? AND priority > 0 AND urgent = 0')
     .get(from, to, sinceSec) as { n: number }).n
+}
+
+// FEATURE 1A (web/message-priority.ts, decidePairBudget): the stored history one unordered pair of local
+// agents brings to its budget decision, read in ONE statement. `from` and `to` are the stored ids of the
+// proposed row's sender and recipient; the pair is UNORDERED, so both directions of its traffic count.
+//
+// WHAT COUNTS (CTE `countable`): the pair's rows in either direction, created at or before `nowSec`, that
+// an ordinary local agent wrote -- not urgent, not from a ranked sender (delivery-order.ts), no
+// slash-qualified id on either side -- and that come AFTER the pair's last human turn. Every status
+// counts: a delivered, done or failed row spent the budget exactly like a pending one, and a row held by
+// this budget (the failed one with PAIR_BUDGET_HELD_PREFIX) is itself an ordinary row of the pair. Normal
+// and HIGH both count; the hourly high budget (countHighForPairSince) is a separate rule. There is no
+// content-based exemption (a completion report is a message like any other), and stop_authorized /
+// affects_current_work do not exempt a row either.
+//
+// THE HUMAN TURN (CTE `last_human`): the newest row one of the human sender ids wrote to EITHER endpoint
+// of the pair. Those ids are rankedSenders() without 'system': the owner from the dashboard, a coordinator
+// handoff, the enabled voice channel, the companion -- read from the stored id, never inferred from
+// content, origin_note, priority or urgent. Creation is the turn, whatever the row's later status. A
+// system notice is not a turn, and neither is an agent answering the owner: a turn is a human row COMING
+// IN. With no such row the episode starts at the beginning of stored history. Rows of the same second are
+// ordered by id, so a row stored before the human in that second is out of the episode and one stored
+// after it is in.
+//
+// WHAT COMES BACK: `count`, the countable rows created at or after `sinceSec` (the rolling window, both
+// ends inclusive), and `heldInEpisode`, whether ANY countable row of the episode -- whatever its age, the
+// window does not apply here -- is a held one. That second answer is what makes the main agent's notice
+// exactly-once per episode without any in-memory state: the failed held row is the marker, and only a
+// later human turn clears it.
+export const PAIR_BUDGET_HELD_PREFIX = 'held: pair budget'
+
+export function countPairMessagesSinceHumanTurn(from: string, to: string, sinceSec: number, nowSec: number): { count: number; heldInEpisode: boolean } {
+  const ranked = rankedSenders()
+  const human = ranked.filter((id) => id !== 'system')
+  const slots = (ids: readonly string[]): string => ids.map(() => '?').join(', ')
+  // rankedSenders() always holds 'system' and the fixed owner-channel ids, so neither list is empty here.
+  // Should one ever be, `IN ()` is a syntax error; it degrades instead: a missing human list matches no
+  // human row, a missing exempt list exempts nobody.
+  const humanFrom = human.length > 0 ? `h.from_agent IN (${slots(human)})` : '0 = 1'
+  const notRanked = ranked.length > 0 ? `AND m.from_agent NOT IN (${slots(ranked)})` : ''
+  const row = db.prepare(`
+    WITH last_human AS (
+      SELECT h.created_at, h.id
+      FROM agent_messages h
+      WHERE ${humanFrom}
+        AND h.to_agent IN (?, ?)
+        AND h.created_at <= ?
+      ORDER BY h.created_at DESC, h.id DESC
+      LIMIT 1
+    ),
+    countable AS (
+      SELECT m.created_at, m.status, m.result
+      FROM agent_messages m
+      LEFT JOIN last_human lh ON 1 = 1
+      WHERE ((m.from_agent = ? AND m.to_agent = ?) OR (m.from_agent = ? AND m.to_agent = ?))
+        AND m.created_at <= ?
+        AND m.urgent = 0
+        ${notRanked}
+        AND instr(m.from_agent, '/') = 0 AND instr(m.to_agent, '/') = 0
+        AND (lh.id IS NULL
+          OR m.created_at > lh.created_at
+          OR (m.created_at = lh.created_at AND m.id > lh.id))
+    )
+    SELECT count(CASE WHEN created_at >= ? THEN 1 END) AS count,
+           coalesce(sum(status = 'failed' AND instr(coalesce(result, ''), ?) = 1), 0) > 0 AS held_in_episode
+    FROM countable
+  `).get(...human, from, to, nowSec, from, to, to, from, nowSec, ...ranked, sinceSec, PAIR_BUDGET_HELD_PREFIX) as { count: number; held_in_episode: number }
+  return { count: row.count, heldInEpisode: row.held_in_episode === 1 }
 }
 
 // Last moment a PULL-delivery agent proved it is alive on the API, in epoch
@@ -5218,7 +6228,20 @@ export function lastMessageFromAgentAt(agent: string): number | null {
 // result either.
 export function markMessageDelivered(id: number): boolean {
   const now = Math.floor(Date.now() / 1000)
-  return db.prepare("UPDATE agent_messages SET status = 'delivered', delivered_at = ? WHERE id = ? AND status = 'pending'").run(now, id).changes > 0
+  return db.transaction(() => {
+    const ok = db.prepare("UPDATE agent_messages SET status = 'delivered', delivered_at = ? WHERE id = ? AND status = 'pending'").run(now, id).changes > 0
+    // HMACINBOUND1125: every delivery of a signed row counts against what the server granted (inbound_sig_log).
+    if (ok) recordSignedDeliveryIfSigned(id)
+    return ok
+  })()
+}
+
+function recordSignedDeliveryIfSigned(id: number): void {
+  db.prepare(
+    `INSERT INTO inbound_sig_log (msg_id, delivered, allowed)
+       SELECT id, 1, 1 FROM agent_messages WHERE id = ? AND inbound_sig IS NOT NULL
+     ON CONFLICT(msg_id) DO UPDATE SET delivered = delivered + 1`,
+  ).run(id)
 }
 
 // Freshness/supersession signal (SB hardening 2026-08-22): how many STRICTLY
@@ -5454,7 +6477,13 @@ export function closeMessagesWithoutDelivery(ids: number[], reason: string): num
   )
   const run = db.transaction((rows: number[]) => {
     let n = 0
-    for (const id of rows) n += stmt.run(now, note, id).changes
+    for (const id of rows) {
+      const c = stmt.run(now, note, id).changes
+      // HMACINBOUND1125: a row closed without delivery is used up too, so a raw UPDATE back to pending cannot revive
+      // it with the owner's voice or its flags.
+      if (c) recordSignedDeliveryIfSigned(id)
+      n += c
+    }
     return n
   })
   return run(ids)
@@ -5498,9 +6527,11 @@ export function failPendingFederatedMessages(peerId: string | undefined, reason:
 // for an agent, returning the claimed rows. A SINGLE `UPDATE ... WHERE
 // status='pending' RETURNING` (NOT a SELECT-then-UPDATE) so two concurrent
 // drains can never double-claim the same message (-> no ghost double-delivery).
-// Backs the main-agent inbox PULL model: the main agent drains its own inbox at
-// each turn (via the drain-inbox endpoint + UserPromptSubmit hook) instead of
-// the router tmux-injecting into its perpetually-busy channel session.
+// It backed the main-agent inbox PULL model until drain-inbox moved to
+// reserve/ack (reserveInboxForAgent + acknowledgeInboxForAgent): a claim marks
+// the rows delivered before the hook has printed them, so a hook that times out
+// loses them. No production caller since; kept for its tests and as the
+// reference delivery order the reserve reproduces.
 export function claimPendingForAgent(toAgent: string, limit: number): AgentMessage[] {
   const now = Math.floor(Date.now() / 1000)
   const rank = deliveryRankSql()
@@ -5512,11 +6543,99 @@ export function claimPendingForAgent(toAgent: string, limit: number): AgentMessa
          ORDER BY ${rank.sql} DESC, created_at ASC, id ASC
          LIMIT ?
        )
-     RETURNING id, from_agent, to_agent, content, status, result, created_at, delivered_at, seen_at, completed_at, priority, urgent, stop_authorized, redelivered_at`,
+     RETURNING id, from_agent, to_agent, content, status, result, created_at, delivered_at, seen_at, completed_at, priority, urgent, stop_authorized, redelivered_at, affects_current_work, inbound_sig`,
   ).all(now, now, toAgent, ...rank.params, limit) as AgentMessage[]
   // RETURNING row order is unspecified; restore the delivery order (card ad771121: high first, then
-  // FIFO with id as the tiebreaker for same-second inserts).
-  return rows.sort(compareDeliveryOrder)
+  // FIFO with id as the tiebreaker for same-second inserts). HMACINBOUND1125: untrusted flags neutralized first.
+  return withTrustedFlags(rows).sort(compareDeliveryOrder)
+}
+
+// Reserve (NOT claim) up to `limit` pending rows for `toAgent`: the rows stay 'pending' with delivered_at,
+// seen_at and the signed-delivery counter untouched, and a lease per row (inbox_delivery_leases) keeps every
+// other reservation off them for INBOX_DELIVERY_LEASE_SECONDS. The receipt comes back to the caller, only
+// its SHA-256 is stored, and acknowledgeInboxForAgent is what turns a live receipt into the delivery. A pull
+// that dies before acknowledging therefore leaves the rows pending; the lease expires and they come round again
+// with redelivered_at set on the returned object. Replaces the destructive claimPendingForAgent on the main pull
+// path; the lease rows are the only thing this writes.
+export function reserveInboxForAgent(toAgent: string, limit: number): InboxReservation {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new RangeError('limit must be an integer between 1 and 100')
+  const rank = deliveryRankSql()
+  return db.transaction(() => {
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    // (a) leases left behind by a row that is gone or no longer pending are worth nothing.
+    db.prepare(
+      `DELETE FROM inbox_delivery_leases
+         WHERE NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.id = inbox_delivery_leases.message_id AND m.status = 'pending')`,
+    ).run()
+    // (b) pending rows of this recipient that no live lease holds, in the delivery order of the legacy claim.
+    const rows = db.prepare(
+      `SELECT id, from_agent, to_agent, content, status, result, created_at, delivered_at, seen_at, completed_at, priority, urgent, stop_authorized, redelivered_at, affects_current_work, inbound_sig
+         FROM agent_messages m
+        WHERE m.to_agent = ? AND m.status = 'pending'
+          AND NOT EXISTS (
+            SELECT 1 FROM inbox_delivery_leases l
+             WHERE l.message_id = m.id AND l.expires_at > ? AND l.expires_at <= ?
+          )
+        ORDER BY ${rank.sql} DESC, m.created_at ASC, m.id ASC
+        LIMIT ?`,
+    ).all(toAgent, nowSeconds, nowSeconds + INBOX_DELIVERY_LEASE_SECONDS, ...rank.params, limit) as AgentMessage[]
+    // (c) nothing to reserve: no receipt, no lease written.
+    if (rows.length === 0) return { messages: [], receipt: null }
+    // (d) the receipt itself is never stored, only its hash.
+    const receipt = randomBytes(32).toString('hex')
+    const receiptHash = inboxReceiptHash(receipt)
+    const upsert = db.prepare(
+      `INSERT INTO inbox_delivery_leases (message_id, recipient, receipt_hash, expires_at, attempt)
+       VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT(message_id) DO UPDATE SET attempt = attempt + 1, receipt_hash = excluded.receipt_hash,
+         expires_at = excluded.expires_at`,
+    )
+    for (const m of rows) upsert.run(m.id, toAgent, receiptHash, nowSeconds + INBOX_DELIVERY_LEASE_SECONDS)
+    const attempts = new Map(
+      (db.prepare(
+        `SELECT message_id, attempt FROM inbox_delivery_leases
+          WHERE recipient = ? AND receipt_hash = ? AND expires_at > ?`,
+      ).all(toAgent, receiptHash, nowSeconds) as { message_id: number; attempt: number }[]).map((l) => [l.message_id, l.attempt]),
+    )
+    // SQL ranked the rows already, but the order is restored like the legacy claim does it (trusted flags first).
+    const messages = withTrustedFlags(rows).sort(compareDeliveryOrder).map((m) =>
+      // A row reserved again after its previous lease lapsed: the freshness marker, on the returned object only
+      // (the stored redelivered_at stays what it was, and the signed fields are not touched).
+      (attempts.get(m.id) ?? 1) >= 2 ? { ...m, redelivered_at: nowSeconds } : m,
+    )
+    return { messages, receipt }
+  })()
+}
+
+// Acknowledge a reservation: every row of this recipient that the receipt currently holds (live lease, row still
+// 'pending') is delivered exactly as the legacy claim delivered it -- status 'delivered', delivered_at and
+// seen_at, one signed-delivery count -- and its lease is removed. Returns how many rows that was. An unknown,
+// repeated, superseded or expired receipt, or one that belongs to another recipient, returns 0 and writes
+// nothing. The receipt is an opaque secret: it is never logged, here or by the hash.
+export function acknowledgeInboxForAgent(toAgent: string, receipt: string): number {
+  if (!RECEIPT_HASH_RE.test(receipt)) return 0
+  return db.transaction(() => {
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const ids = db.prepare(
+      `SELECT l.message_id FROM inbox_delivery_leases l
+         JOIN agent_messages m ON m.id = l.message_id
+        WHERE l.recipient = ? AND l.receipt_hash = ? AND l.expires_at > ?
+          AND m.status = 'pending' AND m.to_agent = ?
+        ORDER BY m.id ASC`,
+    ).all(toAgent, inboxReceiptHash(receipt), nowSeconds, toAgent) as { message_id: number }[]
+    let delivered = 0
+    for (const { message_id } of ids) {
+      // The pending guard keeps a row closed meanwhile (done / failed) as it was closed.
+      const ok = db.prepare(
+        "UPDATE agent_messages SET status = 'delivered', delivered_at = ?, seen_at = COALESCE(seen_at, ?) WHERE id = ? AND status = 'pending' AND to_agent = ?",
+      ).run(nowSeconds, nowSeconds, message_id, toAgent).changes > 0
+      if (!ok) continue
+      recordSignedDeliveryIfSigned(message_id)
+      db.prepare('DELETE FROM inbox_delivery_leases WHERE message_id = ?').run(message_id)
+      delivered++
+    }
+    return delivered
+  })()
 }
 
 export function markMessageDone(id: number, result?: string): boolean {
@@ -5701,9 +6820,16 @@ export function requeueDeliveredOpenForAgent(agent: string, opts: RequeueDeliver
     const skip = db.prepare(
       `UPDATE agent_messages SET requeue_skipped_at = ? WHERE id = ? AND ${guards}`
     )
+    // HMACINBOUND1125: this server re-queue is a granted redelivery, so a signed row it puts back may speak once more
+    // (a raw UPDATE back to pending has no such grant and is caught as a replay).
+    const grant = db.prepare('UPDATE inbound_sig_log SET allowed = allowed + 1 WHERE msg_id = ?')
     return {
       rows,
-      revive: (m) => revive.run(now, now, m.id).changes === 1,
+      revive: (m) => {
+        if (revive.run(now, now, m.id).changes !== 1) return false
+        grant.run(m.id)
+        return true
+      },
       skip: (m) => skip.run(now, m.id).changes === 1,
     }
   })
@@ -5776,8 +6902,9 @@ export function closeOutboundByFederatedReceipt(id: number, peerId: string, stat
 // a still-pending row. The unguarded markMessageFailed above would also
 // "succeed" on a row a concurrent disable/removal purge already failed
 // (result/completed_at change -> changes>0), producing a spurious second
-// notice. The drain-inbox path deliberately keeps the unguarded variant (it
-// fails an already-delivered row).
+// notice. The drain-inbox path calls the unguarded markMessageFailed for a
+// reserved row whose from_agent cannot be framed; a reservation does not change
+// the status, so that row is still 'pending' and is failed like any pending row.
 export function markPendingFederatedFailed(id: number, error: string): boolean {
   const now = Math.floor(Date.now() / 1000)
   return db.prepare("UPDATE agent_messages SET status = 'failed', result = ?, completed_at = ? WHERE id = ? AND status = 'pending'").run(error, now, id).changes > 0
@@ -5932,9 +7059,14 @@ export function getDispatchedPendingStats(
 }
 
 /**
- * True when the agent's last inbound channel message has no later outbound
- * (unanswered question). Used by the context-restart gate.
+ * A Telegram group or supergroup chat_id (a negative integer) in SQL. Such a
+ * message owes no reply (FORCEDREPLY1209), so it is never the open question,
+ * and it must not hide an earlier private one: the selection below skips it.
+ * scripts/hooks/ledger_lib.py GROUP_CHAT_SQL carries this exact string (a test
+ * pins the two), and the hooks' reply guard, live drain and replay use it.
  */
+export const GROUP_CHAT_SQL = "(chat_id GLOB '-[0-9]*' AND substr(chat_id, 2) NOT GLOB '*[^0-9]*')"
+
 /**
  * The message id of the newest inbound that has no outbound after it, or null
  * when nothing is open. Same rule as hasOpenInboundQuestion, but it hands back
@@ -5944,11 +7076,14 @@ export function getDispatchedPendingStats(
  * Returns '' for an open question whose row carries no message id: the caller
  * cannot match that against a marker, and the safe reading of "unknown" is
  * that the agent has not seen it.
+ *
+ * A Telegram group message is skipped (GROUP_CHAT_SQL): the drain never
+ * surfaces one, so counting it would hold the /clear gate shut until a reply.
  */
 export function openInboundQuestionMessageId(agentId: string): string | null {
   const row = db.prepare(
     `SELECT id, created_at, message_id FROM conversation_log
-       WHERE agent_id = ? AND direction = 'in'
+       WHERE agent_id = ? AND direction = 'in' AND NOT ${GROUP_CHAT_SQL}
        ORDER BY created_at DESC, id DESC LIMIT 1`,
   ).get(agentId) as { id: number; created_at: number; message_id: string | null } | undefined
   if (!row) return null
@@ -5962,10 +7097,15 @@ export function openInboundQuestionMessageId(agentId: string): string | null {
   return row.message_id == null ? '' : String(row.message_id)
 }
 
+/**
+ * True when the agent's last inbound channel message has no later outbound
+ * (unanswered question). Used by the restart gates. A Telegram group message
+ * is skipped, as in openInboundQuestionMessageId.
+ */
 export function hasOpenInboundQuestion(agentId: string): boolean {
   const row = db.prepare(
     `SELECT id, created_at FROM conversation_log
-       WHERE agent_id = ? AND direction = 'in'
+       WHERE agent_id = ? AND direction = 'in' AND NOT ${GROUP_CHAT_SQL}
        ORDER BY created_at DESC, id DESC LIMIT 1`,
   ).get(agentId) as { id: number; created_at: number } | undefined
   if (!row) return false
@@ -6073,9 +7213,16 @@ const TASK_RUN_TTL_MS = 30 * 24 * 60 * 60 * 1000
 // 'fired_busy' (AUDITBORITEKVESZ918) belongs here with the other two: it is a
 // DELIVERED run whose prompt went into a busy pane, so it is open until the
 // watchdog sweep closes it. Left out, appendTaskRun would stamp completed_at at
-// injection time and a run that has not even started would read as finished --
-// and the authentication path that proves a wrapper-less prompt really came from
-// the scheduler (see docs + the boritek-nelkuli skill) looks for an OPEN run.
+// injection time and a run that has not even started would read as finished.
+//
+// Checking that a wrapper-less prompt really came from the scheduler by finding
+// its OPEN run is a procedure-level rule: no code does it today (the only
+// readers of open rows are queue-view, the restart reconcile and
+// markTaskRunCompleted). Only an open run of a PROMPT task counts there (task
+// type not 'command'). A command task's row is open, as 'fired', while its
+// command runs (SCHEDDONEA1127), but a command task never sends a prompt, so
+// its open row proves nothing. If the check is ever automated, the
+// type != 'command' condition is part of it.
 export const OPEN_TASK_RUN_STATUSES: ReadonlySet<string> = new Set(['fired', 'fired_late', 'fired_busy'])
 
 // HBFABRIC1003 gap guard: did a heartbeat digest (first line "## Heartbeat ")
@@ -6116,8 +7263,17 @@ export function appendTaskRun(name: string, agent: string, status = 'fired'): nu
   return Number(info.lastInsertRowid)
 }
 
-/** How a run ENDED. Distinct from `status`, which is how it was dispatched. */
-export type TaskRunOutcome = 'done' | 'abandoned' | 'lost' | 'interrupted'
+/**
+ * How a run ENDED. Distinct from `status`, which is how it was dispatched.
+ * 'unauth' (DOCKERUNAUTHRUN1118): the session took the prompt and went idle, but its only reply was Claude Code's
+ * "Not logged in" authentication error, so nothing ran. Not 'done': duration statistics and once-task success
+ * filter on 'done' and must not count it.
+ * 'failed' (SCHEDDONEA1127): a command task whose command did not succeed (non-zero exit, timeout, spawn error).
+ * Not 'done' either, for the same reason.
+ * 'done-unverified' (SCHEDDONEB1127): the session took a turn and went idle, but the prompt's delivery was not
+ * verified intact (closedRunOutcome, schedule-runner.ts). Not counted as a success either.
+ */
+export type TaskRunOutcome = 'done' | 'abandoned' | 'lost' | 'interrupted' | 'unauth' | 'failed' | 'done-unverified'
 
 /**
  * Close a run. Idempotent by design: the WHERE clause refuses to overwrite an
@@ -6133,6 +7289,15 @@ export function setTaskRunDelivery(runId: number, verdict: string): boolean {
   const info = db.prepare(
     'UPDATE task_runs SET delivery = ? WHERE id = ? AND delivery IS NULL'
   ).run(verdict, runId)
+  return info.changes > 0
+}
+
+/**
+ * TASKRUNERRDUP1109: an attempt that opened its run row and then failed: that row becomes the 'error' run and is closed
+ * now (an already-closed row keeps its completed_at). No second row. Returns true when the row was updated.
+ */
+export function markTaskRunFireError(runId: number, now = Date.now()): boolean {
+  const info = db.prepare("UPDATE task_runs SET status = 'error', completed_at = COALESCE(completed_at, ?) WHERE id = ?").run(now, runId)
   return info.changes > 0
 }
 
@@ -6240,10 +7405,9 @@ export function listTaskRunHistory(name: string, limit: number): TaskRunHistoryE
 // not counted until someone decides it opens a run.
 //   fired, fired_late, fired_busy: the scheduler's typed and queued fires
 //   sent-direct: the direct heartbeat digest (DIRECT_DIGEST_RUN_STATUS)
-//   error: a fire that failed. Kept as before: when the send throws after the
-//     'fired' row was written, this is a second row for the same attempt, and
-//     the row alone cannot tell that case apart from a fire that failed before
-//     any row was opened.
+//   error: a fire that failed. One row per failed attempt: when the throw comes
+//     after the run row was written, that row is turned into the error
+//     (markTaskRunFireError, TASKRUNERRDUP1109) instead of a second row.
 const RUN_OPENING_STATUSES = ['fired', 'fired_late', 'fired_busy', 'sent-direct', 'error'] as const
 const RAN_STATUS_SQL = `status IN (${RUN_OPENING_STATUSES.map(s => `'${s}'`).join(', ')})`
 
@@ -6400,6 +7564,15 @@ export function clearPendingTaskRetryOwnerAlert(taskName: string, agentName: str
 // the same outage stay at debug so a machine without Ollama does not fill
 // the log; a success re-arms the warning for the next outage.
 let embeddingBackendWarned = false
+let nextQueryEmbeddingAttempt = 0
+// The structured fields of the latest embedding failure, for the backfill warning (null after a success).
+let lastEmbedFailure: EmbedFailureFields | null = null
+
+// The error code of the latest failure. Read through a function: inside backfillEmbeddings TypeScript narrows the
+// module-level variable to null after its reset and would not see the assignments the embedding calls make.
+function lastEmbedErrCode(): string | undefined {
+  return lastEmbedFailure?.errCode
+}
 
 // Pure: which level the next embedding failure is logged at.
 export function decideEmbeddingFailureLevel(alreadyWarned: boolean): 'warn' | 'debug' {
@@ -6444,22 +7617,113 @@ function embedKeepAlive(): string | number | undefined {
   try { return parseEmbedKeepAlive(String(getEffectiveSettingValue('EMBED_KEEP_ALIVE') ?? '')) } catch { return undefined }
 }
 
+// #3023: a CPU-only host embeds about 40 ms per character, so a 2000-character chunk can overrun the deadline, and the
+// abandoned calls pile up behind Ollama's single slot. Both limits are settings, read per call; the defaults are the
+// previous fixed values. A value that is not a positive integer (set outside the settings UI) falls back to the default.
+export const DEFAULT_EMBED_MAX_CHARS = 2000
+function positiveIntSetting(key: string): number | undefined {
+  try {
+    const n = Number(getEffectiveSettingValue(key))
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined
+  } catch { return undefined }
+}
+export function embedMaxChars(): number {
+  return positiveIntSetting('EMBED_MAX_CHARS') ?? DEFAULT_EMBED_MAX_CHARS
+}
+export function embedTimeoutMs(): number {
+  const s = positiveIntSetting('EMBED_TIMEOUT_SECONDS')
+  return s !== undefined ? s * 1000 : TOOL_TIMEOUTS['ollama-embedding']
+}
+
+function queryEmbedTimeoutMs(): number {
+  const override = positiveIntSetting('EMBED_QUERY_TIMEOUT_SECONDS')
+  return Math.min(embedTimeoutMs(), (override ?? 3) * 1000)
+}
+
+// The embedding key must never reach a log line, so an embedding failure is logged as STRUCTURED fields only: the
+// error name, its code (ECONNREFUSED, ENOTFOUND, ...) and the HTTP status. Neither the error text (fetch can quote
+// the request URL or a rejected header value) nor the EMBED_URL content is ever logged: the key belongs in
+// EMBED_API_KEY, and whatever else is in EMBED_URL does not appear in the error log. This removes the whole class of
+// spellings (raw, percent-encoded, double-encoded, in the host, port, userinfo, path or query) instead of chasing them.
+class EmbedHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`embedding backend answered HTTP ${status}`)
+    this.name = 'EmbedHttpError'
+  }
+}
+
+// The key is a bearer secret, so it only ever travels over TLS or to this very host. Pure: whether `url` may
+// carry the EMBED_API_KEY, i.e. it is https, or http to a loopback host (localhost, 127.0.0.0/8, ::1). Anything
+// else is refused, and so is a string that does not parse: nothing proves it is safe. `url` is the exact string
+// fetch is about to be given. WHATWG URL normalises the host (numeric IPv4 spellings, IPv6 zeros, case), and an
+// anchored test keeps look-alikes such as 127.0.0.1.example.com or localhost.example.com out.
+export function embedUrlMayCarryKey(url: string): boolean {
+  let parsed: URL
+  try { parsed = new URL(url) } catch { return false }
+  if (parsed.protocol === 'https:') return true
+  if (parsed.protocol !== 'http:') return false
+  const host = parsed.hostname
+  return host === 'localhost' || host === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+}
+
+// Thrown BEFORE any request when a key is set and the URL is not allowed to carry it: the call never leaves
+// the process, and the failure takes the same warn-once path as an unreachable backend.
+class EmbedInsecureUrlError extends Error {
+  readonly code = 'EMBED_INSECURE_URL'
+  constructor() {
+    super('EMBED_API_KEY is set but EMBED_URL is neither https nor loopback; the key is not sent')
+    this.name = 'EmbedInsecureUrlError'
+  }
+}
+
+type EmbedFailureFields = { errName?: string; errCode?: string; httpStatus?: number }
+
+// A name or code is only logged when it is a short plain token, so no free text can ride along in it.
+const SAFE_LOG_TOKEN = /^[A-Za-z0-9_.-]{1,64}$/
+
+function embedFailureFields(err: unknown): EmbedFailureFields {
+  const e = err as { name?: unknown; code?: unknown; cause?: { code?: unknown } } | null | undefined
+  const token = (v: unknown): string | undefined => (typeof v === 'string' && SAFE_LOG_TOKEN.test(v) ? v : undefined)
+  const out: EmbedFailureFields = {}
+  const errName = token(e?.name)
+  const errCode = token(e?.code) ?? token(e?.cause?.code)
+  if (errName) out.errName = errName
+  if (errCode) out.errCode = errCode
+  if (err instanceof EmbedHttpError) out.httpStatus = err.status
+  return out
+}
+
 export async function generateEmbedding(text: string, kind: 'query' | 'document' = 'document'): Promise<number[] | null> {
   try {
     const keepAlive = embedKeepAlive()
-    const resp = await fetch(`${EMBED_URL}/api/embeddings`, {
+    const embedEndpoint = `${EMBED_URL}/api/embeddings`
+    // No request, and no Authorization header, to a plain-http remote host: the key would cross the network in clear.
+    if (EMBED_API_KEY && !embedUrlMayCarryKey(embedEndpoint)) throw new EmbedInsecureUrlError()
+    const resp = await fetch(embedEndpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(EMBED_API_KEY ? { Authorization: `Bearer ${EMBED_API_KEY}` } : {}),
+      },
+      // With a key set, a redirect is an error: the Authorization header must never follow a 3xx to
+      // another host. An Ollama-compatible /api/embeddings endpoint has no reason to redirect.
+      ...(EMBED_API_KEY ? { redirect: 'error' as const } : {}),
       body: JSON.stringify({
         model: EMBED_MODEL,
-        prompt: embedPrefix(kind) + text.slice(0, 2000),
+        prompt: embedPrefix(kind) + text.slice(0, embedMaxChars()),
         ...(keepAlive !== undefined ? { keep_alive: keepAlive } : {}),
       }),
-      signal: AbortSignal.timeout(TOOL_TIMEOUTS['ollama-embedding']),
+      signal: AbortSignal.timeout(kind === 'query' ? queryEmbedTimeoutMs() : embedTimeoutMs()),
     })
+    // An explicit HTTP error (401 from a wrong or missing EMBED_API_KEY, 404 for a missing model) must
+    // surface through the same warn-once path as an unreachable backend; before, its JSON body had no
+    // `embedding` and the call returned null without a trace. `=== false` keeps a bare stub without `ok`
+    // working.
+    if (resp.ok === false) throw new EmbedHttpError(Number(resp.status))
     const data = await resp.json() as { embedding?: number[] }
-    if (!data.embedding || data.embedding.length === 0) return null
+    if (!Array.isArray(data.embedding) || data.embedding.length === 0 || !data.embedding.every(Number.isFinite)) return null
     embeddingBackendWarned = false
+    lastEmbedFailure = null
     // Matryoshka truncation. Only ever CUT, never pad: slicing a vector that is
     // already shorter than EMBED_DIMS would silently store a dimension that
     // does not match what the model produces.
@@ -6473,11 +7737,17 @@ export async function generateEmbedding(text: string, kind: 'query' | 'document'
     // diagnosable.
     const level = decideEmbeddingFailureLevel(embeddingBackendWarned)
     embeddingBackendWarned = true
+    // Structured fields only: no error text and no EMBED_URL content (see embedFailureFields).
+    lastEmbedFailure = embedFailureFields(err)
     logger[level](
-      { err: (err as Error)?.message ?? String(err), embedUrl: EMBED_URL, embedModel: EMBED_MODEL },
-      level === 'warn'
-        ? 'Embedding generation failed -- embedding backend unreachable or model missing (Ollama not installed/running at EMBED_URL?). Memory search runs FTS-only until it recovers; further failures are logged at debug.'
-        : 'Embedding generation failed (backend still unavailable)',
+      { ...lastEmbedFailure, embedModel: EMBED_MODEL },
+      err instanceof EmbedInsecureUrlError
+        ? (level === 'warn'
+            ? 'Embedding not sent -- EMBED_API_KEY is set but EMBED_URL is neither https nor a loopback address, so the key is never sent over plain http. Use an https EMBED_URL (or drop the key). Memory search runs FTS-only until then; further failures are logged at debug.'
+            : 'Embedding not sent (EMBED_API_KEY with a non-https, non-loopback EMBED_URL)')
+        : level === 'warn'
+          ? 'Embedding generation failed -- embedding backend unreachable or model missing (Ollama not installed/running at EMBED_URL?). Memory search runs FTS-only until it recovers; further failures are logged at debug.'
+          : 'Embedding generation failed (backend still unavailable)',
     )
     return null
   }
@@ -6578,6 +7848,59 @@ interface VectorHit {
   similarity: number
 }
 
+function decodeStoredEmbedding(stored: string | Buffer, len: number): CachedEmbedding {
+  let vec: Float32Array | Float64Array | null = null
+  let parsed: unknown
+  let failed = false
+  let normSq = 0
+  if (Buffer.isBuffer(stored)) {
+    if (stored.length === 0 || stored.length % 4 !== 0) {
+      failed = true
+    } else {
+      vec = new Float32Array(stored.length / 4)
+      for (let i = 0; i < vec.length; i++) {
+        const value = stored.readFloatLE(i * 4)
+        if (!Number.isFinite(value)) {
+          vec = null
+          failed = true
+          break
+        }
+        vec[i] = value
+        normSq += value * value
+      }
+    }
+  } else {
+    try { parsed = JSON.parse(stored) } catch { failed = true }
+    if (!failed && Array.isArray(parsed) && parsed.every(x => typeof x === 'number')) {
+      // Preserve the arithmetic and ranking of already stored JSON vectors.
+      vec = Float64Array.from(parsed as number[])
+      for (let i = 0; i < vec.length; i++) normSq += vec[i] * vec[i]
+      parsed = undefined
+    }
+  }
+  // Estimate the entry and Map overhead, plus the typed array or legacy JS data.
+  const bytes = 128 + (vec?.byteLength ?? (parsed === undefined ? 0 : len * 8))
+  return { len, vec, parsed, failed, normSq, bytes }
+}
+
+function scoreStoredEmbedding(entry: CachedEmbedding, query: number[], normQ: number): number | undefined {
+  if (entry.vec === null) {
+    // Preserve the old handling of malformed and non-numeric JSON vectors.
+    if (entry.failed) return 0
+    try {
+      const emb = entry.parsed as number[]
+      if (emb.length !== query.length) return undefined
+      return cosineSimilarity(query, emb)
+    } catch {
+      return 0
+    }
+  }
+  if (entry.vec.length !== query.length) return undefined
+  let dot = 0
+  for (let i = 0; i < query.length; i++) dot += query[i] * entry.vec[i]
+  return dot / (normQ * Math.sqrt(entry.normSq))
+}
+
 function vectorSearch(
   agentId: string,
   queryEmbedding: number[],
@@ -6600,79 +7923,52 @@ function vectorSearch(
     `SELECT id, octet_length(embedding) AS elen FROM memories WHERE embedding IS NOT NULL AND (embedding_model IS NULL OR embedding_model = ?) AND (agent_id = ? OR category = 'shared')${category ? ' AND category = ?' : ''} AND retracted_at IS NULL${dt.sql}`
   ).all(embedIdentity(), agentId, ...(category ? [category] : []), ...dt.params) as { id: number; elen: number }[]
 
-  // Parse only what is new or changed since the last call.
-  let getVec: Database.Statement | null = null
-  const live: { id: number; entry: CachedEmbedding }[] = []
-  for (const c of cands) {
-    let entry = embeddingCache.get(c.id)
-    if (!entry || entry.len !== c.elen) {
-      getVec ??= db.prepare('SELECT embedding, octet_length(embedding) AS elen FROM memories WHERE id = ?')
-      const r = getVec.get(c.id) as { embedding: string | null; elen: number } | undefined
-      if (!r || r.embedding == null) { embeddingCache.delete(c.id); continue }
-      // A vector that does not parse keeps its former treatment: scored 0, not dropped.
-      let vec: Float64Array | null = null
-      let parsed: unknown = undefined
-      let failed = false
-      let normSq = 0
-      try { parsed = JSON.parse(r.embedding) } catch { failed = true }
-      if (!failed && Array.isArray(parsed) && parsed.every(x => typeof x === 'number')) {
-        vec = Float64Array.from(parsed as number[])
-        for (let i = 0; i < vec.length; i++) normSq += vec[i] * vec[i]
-        parsed = undefined
-      }
-      entry = { len: r.elen, vec, parsed, failed, normSq, norm: Math.sqrt(normSq) }
-      // The bound holds at every insert, not only between calls.
-      if (embeddingCache.size >= EMBEDDING_CACHE_MAX) embeddingCache.clear()
-      embeddingCache.set(c.id, entry)
-    }
-    live.push({ id: c.id, entry })
+  // A BLOB rewrite can keep the same length. Local writers evict by row ID,
+  // and data_version detects commits through other SQLite connections.
+  const dataVersion = db.pragma('data_version', { simple: true }) as number
+  if (embeddingCacheDataVersion !== dataVersion) {
+    clearEmbeddingCache()
+    embeddingCacheDataVersion = dataVersion
   }
 
-  // A vector written by a DIFFERENT model has a different length, and the
-  // cosine loop walks the QUERY's length: the missing entries read as undefined
-  // and the score comes back NaN. NaN compares false against everything, so it
-  // neither sorts to the top nor raises -- the search quietly returns junk.
-  // Drop the mismatches instead, so a half-migrated table degrades to "fewer
-  // results" rather than "wrong results". The score is cosineSimilarity's,
-  // bit for bit: each sum is accumulated in index order, as there.
-  let normQ = 0
-  for (let i = 0; i < queryEmbedding.length; i++) normQ += queryEmbedding[i] * queryEmbedding[i]
-  const sqrtNormQ = Math.sqrt(normQ)
-  const scored: { id: number; similarity: number }[] = []
-  const similarities: number[] = []
-  for (let k = 0; k < live.length; k++) {
-    const { id, entry } = live[k]
-    if (entry.vec === null) {
-      // Anything but an array of numbers (never written by this code): the old
-      // per-row code verbatim, so its result, including a throw scored 0, is unchanged.
-      if (entry.failed) {
-        scored.push({ id, similarity: 0 })
-        similarities.push(0)
-        continue
-      }
-      try {
-        const emb = entry.parsed as number[]
-        if (emb.length !== queryEmbedding.length) continue
-        const sim = cosineSimilarity(queryEmbedding, emb)
-        scored.push({ id, similarity: sim })
-        similarities.push(sim)
-      } catch {
-        scored.push({ id, similarity: 0 })
-        similarities.push(0)
-      }
+  let sumQ = 0
+  for (const component of queryEmbedding) sumQ += component * component
+  const normQ = Math.sqrt(sumQ)
+  type Score = { id: number; similarity: number }
+  const scores = new Array<Score | undefined>(cands.length)
+  const misses: number[] = []
+  // Score the cache hits first so a scan larger than the cache can only evict
+  // entries already used by this query. Preserve SQL order for tied rankings.
+  for (let i = 0; i < cands.length; i++) {
+    const { id, elen } = cands[i]
+    const entry = embeddingCache.get(id)
+    if (!entry || entry.len !== elen) {
+      misses.push(i)
       continue
     }
-    if (entry.vec.length !== queryEmbedding.length) continue
-    let dot = 0
-    for (let i = 0; i < queryEmbedding.length; i++) dot += queryEmbedding[i] * entry.vec[i]
-    const sim = dot / (sqrtNormQ * entry.norm)
-    scored.push({ id, similarity: sim })
-    similarities.push(sim)
+    const similarity = scoreStoredEmbedding(entry, queryEmbedding, normQ)
+    if (similarity !== undefined) scores[i] = { id, similarity }
   }
+  if (misses.length > 0) {
+    const getVec = db.prepare('SELECT embedding, octet_length(embedding) AS elen FROM memories WHERE id = ?')
+    for (const i of misses) {
+      const { id } = cands[i]
+      const r = getVec.get(id) as { embedding: string | Buffer | null; elen: number } | undefined
+      if (!r || r.embedding == null) {
+        forgetCachedEmbedding(id)
+        continue
+      }
+      const entry = decodeStoredEmbedding(r.embedding, r.elen)
+      const similarity = scoreStoredEmbedding(entry, queryEmbedding, normQ)
+      if (similarity !== undefined) scores[i] = { id, similarity }
+      cacheEmbedding(id, entry)
+    }
+  }
+  const scored = scores.filter((score): score is Score => score !== undefined)
 
   // The floor comes from EVERY scored row, before the cut to `limit`: the
   // plateau is a property of the corpus, not of the top of the list.
-  const floor = vectorSimilarityFloor(similarities)
+  const floor = vectorSimilarityFloor(scored.map(score => score.similarity))
   scored.sort((a, b) => b.similarity - a.similarity)
   const top = scored.slice(0, limit)
   if (top.length === 0) return { hits: [], floor }
@@ -6747,7 +8043,11 @@ export async function hybridSearch(
   // score is NOT the one it had before the floor existed: the vector rank below
   // is computed on the already filtered list, so a kept row moves up past the
   // dropped ones and its RRF term grows accordingly.
-  const queryEmbedding = await generateEmbedding(query, 'query')
+  let queryEmbedding: number[] | null = null
+  if (Date.now() >= nextQueryEmbeddingAttempt) {
+    queryEmbedding = await generateEmbedding(query, 'query')
+    nextQueryEmbeddingAttempt = queryEmbedding ? 0 : Date.now() + 10_000
+  }
   const vec = queryEmbedding
     ? vectorSearch(agentId, queryEmbedding, limit * 2, category, range)
     : { hits: [] as VectorHit[], floor: 0 }
@@ -6810,17 +8110,20 @@ export interface BackfillResult {
 }
 
 export async function backfillEmbeddings(): Promise<BackfillResult> {
-  const rows = db.prepare('SELECT id, content, keywords FROM memories WHERE (embedding IS NULL OR (embedding_model IS NOT NULL AND embedding_model != ?)) AND retracted_at IS NULL').all(embedIdentity()) as { id: number; content: string; keywords: string | null }[]
+  const connection = db
+  const identity = embedIdentity()
+  const rows = connection.prepare('SELECT id, content, keywords FROM memories WHERE (embedding IS NULL OR (embedding_model IS NOT NULL AND embedding_model != ?)) AND retracted_at IS NULL').all(identity) as { id: number; content: string; keywords: string | null }[]
   let count = 0
+  // The failure fields of an EARLIER run must not decorate this run's warning: an empty 200 answer returns null
+  // without touching them, so without the reset a stale errName / httpStatus would be reported as the cause.
+  lastEmbedFailure = null
   for (const row of rows) {
     const text = row.content + (row.keywords ? ' ' + row.keywords : '')
     const emb = await generateEmbedding(text)
     if (emb) {
       // The write only lands if the row still holds the text that was embedded; an
       // edit in between leaves the vector NULL for the next backfill round.
-      const stored = db.prepare('UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ? AND content = ? AND keywords IS ?').run(JSON.stringify(emb), embedIdentity(), row.id, row.content, row.keywords).changes > 0
-      forgetCachedEmbedding(row.id)
-      if (stored) count++
+      if (storeEmbedding(connection, identity, row.id, row.content, row.keywords, emb)) count++
     }
     // Small delay to not overwhelm Ollama
     await new Promise(r => setTimeout(r, 100))
@@ -6829,8 +8132,10 @@ export async function backfillEmbeddings(): Promise<BackfillResult> {
     // The 2026-09-24/25 signature: work pending, nothing embedded, no error
     // surfaced. One WARN per run names it.
     logger.warn(
-      { pending: rows.length, embedUrl: EMBED_URL, embedModel: EMBED_MODEL },
-      'Embedding backfill embedded 0 of the pending memories -- the embedding backend answered none of them (Ollama not installed/running, or EMBED_MODEL missing); the backlog stays until it does',
+      { pending: rows.length, ...(lastEmbedFailure ?? {}), embedModel: EMBED_MODEL },
+      lastEmbedErrCode() === 'EMBED_INSECURE_URL'
+        ? 'Embedding backfill embedded 0 of the pending memories -- no request was sent: EMBED_API_KEY is set but EMBED_URL is neither https nor loopback; the backlog stays until EMBED_URL is https (or the key is dropped)'
+        : 'Embedding backfill embedded 0 of the pending memories -- the embedding backend answered none of them (Ollama not installed/running, or EMBED_MODEL missing); the backlog stays until it does',
     )
   }
   return { attempted: rows.length, embedded: count, failed: rows.length - count }
@@ -7391,6 +8696,40 @@ export function logConfigChange(
   ).run(key, oldValue === null ? null : String(oldValue), newValue === null ? null : String(newValue), actor, now)
 }
 
+// --- Action log (#2838) ---
+export interface ActionLogRow {
+  id: number
+  created_at: number
+  type: string
+  agent_id: string | null
+  keys: string
+  summary: string
+  dedup: string | null
+}
+
+/** Append one action row. Returns false when `dedup` is set and a row with it already exists. */
+export function insertActionLog(row: {
+  type: string; summary: string; keys?: Record<string, string>; agentId?: string | null; createdAt?: number; dedup?: string | null
+}): boolean {
+  const r = db.prepare(
+    'INSERT OR IGNORE INTO action_log (created_at, type, agent_id, keys, summary, dedup) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(row.createdAt ?? Math.floor(Date.now() / 1000), row.type, row.agentId ?? null, JSON.stringify(row.keys ?? {}),
+    row.summary, row.dedup ?? null)
+  return r.changes > 0
+}
+
+export function listActionLog(limit = 100): ActionLogRow[] {
+  return db.prepare('SELECT * FROM action_log ORDER BY created_at DESC, id DESC LIMIT ?').all(limit) as ActionLogRow[]
+}
+
+/** DASHUSERGATE1123: how many audit rows of `key` with this new_value were written since `sinceSec` (unix seconds). */
+export function countConfigChangesSince(key: string, newValue: string, sinceSec: number): number {
+  const row = db.prepare(
+    'SELECT COUNT(*) AS n FROM config_change_log WHERE key = ? AND new_value = ? COLLATE NOCASE AND created_at >= ?',
+  ).get(key, newValue, sinceSec) as { n: number }
+  return row.n
+}
+
 export interface ConfigChangeLogRow {
   id: number
   key: string
@@ -7407,6 +8746,8 @@ export interface SupportConsentRow {
   id: number
   grant_id: string
   consent_version: number
+  consent_sha256: string | null
+  consent_lang: 'hu' | 'en' | null
   consent_at: string
   locale: string | null
   key_names: string
@@ -7421,6 +8762,8 @@ export interface SupportConsentRow {
 export function insertSupportConsent(row: {
   grantId: string
   consentVersion: number
+  consentSha256: string | null
+  consentLang: 'hu' | 'en' | null
   consentAt: string
   locale: string | null
   keyNames: readonly string[]
@@ -7428,8 +8771,8 @@ export function insertSupportConsent(row: {
   actor: string
 }): boolean {
   const info = db.prepare(
-    'INSERT OR IGNORE INTO support_consents (grant_id, consent_version, consent_at, locale, key_names, created_via, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-  ).run(row.grantId, row.consentVersion, row.consentAt, row.locale, row.keyNames.join(','), row.createdVia, row.actor, Math.floor(Date.now() / 1000))
+    'INSERT OR IGNORE INTO support_consents (grant_id, consent_version, consent_sha256, consent_lang, consent_at, locale, key_names, created_via, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(row.grantId, row.consentVersion, row.consentSha256, row.consentLang, row.consentAt, row.locale, row.keyNames.join(','), row.createdVia, row.actor, Math.floor(Date.now() / 1000))
   return info.changes === 1
 }
 
@@ -7966,6 +9309,10 @@ export interface Approval {
   // The sub-agent allowed to consume this row with its own token; NULL = none.
   // Optional in the type only, like consumed_by above.
   for_agent?: string | null
+  /** Unix seconds when the owner notification actually left for the channel,
+   *  or null when it never did (suppressed, failed, or not yet sent).
+   *  Optional in the type only, like consumed_by above. */
+  notified_at?: number | null
 }
 
 export function createApproval(params: {
@@ -8010,6 +9357,7 @@ export function createApproval(params: {
     content_hash: params.content_hash ?? null,
     consumed_at: null,
     for_agent: params.for_agent ?? null,
+    notified_at: null,
   }
 }
 
@@ -8025,6 +9373,132 @@ export function resolveApproval(id: string, status: 'approved' | 'rejected' | 't
         telegram_message_id = COALESCE(?, telegram_message_id)
     WHERE id = ? AND status = 'pending'
   `).run(status, now, resolvedBy, telegramMessageId ?? null, id).changes > 0
+}
+
+// AGENTCREATEPR1-1119: the channel-independent decision core. A channel adapter (Slack, the Teams card, later more)
+// verifies on its own who decided, where and on which message, without any agent in the chain; the core then records
+// the decision with the same rules for every channel. The adapters keep their own decision rows (approval_slack_posts,
+// approval_teams_cards) and close them in the same transaction as the core's write.
+
+/** What a channel adapter verified about one decision. */
+export interface ApprovalEvidence {
+  /** The channel whose adapter verified the decision: 'slack', 'teams', ... */
+  channel: string
+  /** How the owner decided there ('reaction', 'reply', 'card'), or the refusal mode that turned it into a rejection. */
+  mode: string
+  /**
+   * The verified ids the audit names in resolved_by, in order (the owner's user id, the deciding message, a refusal
+   * reason). A channel with its own decision row (the Teams card) keeps its ids there and passes none.
+   */
+  trail?: readonly string[]
+}
+
+/** The audit value of a decision: `<channel>_<mode>` and then the trail, colon separated. */
+export function approvalResolvedBy(e: ApprovalEvidence): string {
+  return [`${e.channel}_${e.mode}`, ...(e.trail ?? [])].join(':')
+}
+
+export type ApprovalDecideOutcome = 'decided' | 'not_pending' | 'content_changed' | 'expired'
+
+/**
+ * The core's one write, run INSIDE the caller's transaction. In this order: the request must be pending; when the
+ * adapter showed the owner a content hash, the request must still carry exactly that hash; an approval must come before
+ * the timeout (a rejection may land after it). Only then is the request resolved, and the UPDATE repeats every condition.
+ */
+/**
+ * AGENTCREATEPR2-1119: categories whose approval is bound to content the server stored (agent_create: the spec). Such a
+ * request is approved only when it carries a content hash AND the adapter showed the owner exactly that hash; a missing
+ * hash on either side is never an approval. A rejection needs neither.
+ */
+export const HASH_BOUND_APPROVAL_CATEGORIES: ReadonlySet<string> = new Set(['agent_create', 'schedule_change', 'voice_action'])
+
+function decideApprovalInTx(p: {
+  approvalId: string; status: 'approved' | 'rejected'; resolvedBy: string; expectedContentHash?: string; now: number
+}): ApprovalDecideOutcome {
+  const before = db.prepare('SELECT status, category, content_hash, timeout_at FROM approvals WHERE id = ?').get(p.approvalId) as
+    Pick<Approval, 'status' | 'category' | 'content_hash' | 'timeout_at'> | undefined
+  if (!before || before.status !== 'pending') return 'not_pending'
+  const checksHash = p.expectedContentHash !== undefined
+  // A null is never a hash the owner was shown (a JS caller can still pass one): it matches nothing.
+  if (checksHash && (p.expectedContentHash === null || before.content_hash !== p.expectedContentHash)) return 'content_changed'
+  if (p.status === 'approved' && HASH_BOUND_APPROVAL_CATEGORIES.has(before.category)
+    && (!checksHash || typeof before.content_hash !== 'string' || !before.content_hash)) return 'content_changed'
+  if (p.status === 'approved' && before.timeout_at != null && before.timeout_at <= p.now) return 'expired'
+  const changed = db.prepare(`
+    UPDATE approvals SET status = ?, resolved_at = ?, resolved_by = ?
+    WHERE id = ? AND status = 'pending' AND (? = 0 OR content_hash IS ?) AND (? = 'rejected' OR timeout_at IS NULL OR timeout_at > ?)
+  `).run(p.status, p.now, p.resolvedBy, p.approvalId, checksHash ? 1 : 0, p.expectedContentHash ?? null, p.status, p.now).changes > 0
+  return changed ? 'decided' : 'not_pending'
+}
+
+/**
+ * A category's consumer: what runs after an approval of that category is decided as approved (PR-2: agent_create). It
+ * runs after the transaction committed, at most once per decision; a throw is logged and never undoes the decision.
+ * No category registers one yet: email_send's consumer is still the 30-minute send window on the send path.
+ */
+export type ApprovalConsumer = (approval: Approval) => void
+const approvalConsumers = new Map<string, ApprovalConsumer>()
+
+export function registerApprovalConsumer(category: string, consumer: ApprovalConsumer): void {
+  if (approvalConsumers.has(category)) throw new Error(`approval consumer already registered: ${category}`)
+  approvalConsumers.set(category, consumer)
+}
+
+/** VOICEACTION1204: what runs after a request of the category is decided as rejected through the core (a notice only). */
+const approvalRejectionHooks = new Map<string, ApprovalConsumer>()
+export function registerApprovalRejectionHook(category: string, hook: ApprovalConsumer): void {
+  if (approvalRejectionHooks.has(category)) throw new Error(`approval rejection hook already registered: ${category}`)
+  approvalRejectionHooks.set(category, hook)
+}
+
+/** Call only for a decision the core recorded ('decided'); runs the consumer of an approved request's category. */
+function runApprovalConsumer(approvalId: string): void {
+  // The consumer runs after the decision committed (Dani, #2903): inside a caller's transaction a consumer's own write
+  // would commit or roll back with the caller's, and a consumer that creates something must not.
+  if (db.inTransaction) throw new Error('approval consumer called inside a transaction; it runs after the commit')
+  const approval = getApproval(approvalId)
+  if (approval?.status === 'rejected') {
+    const hook = approvalRejectionHooks.get(approval.category)
+    if (!hook) return
+    try { hook(approval) } catch (err) {
+      logger.error({ approvalId, category: approval.category, err: err instanceof Error ? err.message : String(err) }, 'approval rejection hook failed; the decision stands')
+    }
+    return
+  }
+  if (!approval || approval.status !== 'approved') return
+  const consumer = approvalConsumers.get(approval.category)
+  if (!consumer) return
+  try {
+    consumer(approval)
+  } catch (err) {
+    logger.error({ approvalId, category: approval.category, err: err instanceof Error ? err.message : String(err) }, 'approval consumer failed; the decision stands')
+  }
+}
+
+/**
+ * One decision from a channel adapter that has no decision row of its own, in one transaction, then the category's
+ * consumer. The Slack and Teams adapters call the same core inside their own transactions (decideApprovalFromSlack,
+ * decideApprovalFromTeams).
+ */
+export function decideApproval(p: {
+  approvalId: string; status: 'approved' | 'rejected'; evidence: ApprovalEvidence; expectedContentHash?: string
+  /** DELEGAPPROVER1123: an approval_events 'decided' row, written in the same transaction, only when the core decided. */
+  decidedEvent?: { actor: string; reason: string; ref: string | null }
+}): { outcome: ApprovalDecideOutcome; approval: Approval | undefined } {
+  const outcome = db.transaction(() => {
+    const now = Math.floor(Date.now() / 1000)
+    const o = decideApprovalInTx({
+      approvalId: p.approvalId, status: p.status, resolvedBy: approvalResolvedBy(p.evidence),
+      expectedContentHash: p.expectedContentHash, now,
+    })
+    if (o === 'decided' && p.decidedEvent) {
+      db.prepare('INSERT INTO approval_events (approval_id, event, reason, actor, ref, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(p.approvalId, 'decided', p.decidedEvent.reason, p.decidedEvent.actor, p.decidedEvent.ref, now)
+    }
+    return o
+  })()
+  if (outcome === 'decided') runApprovalConsumer(p.approvalId)
+  return { outcome, approval: getApproval(p.approvalId) }
 }
 
 // APPROVALSLACK1030 (2): the posted request (approval_slack_posts).
@@ -8046,17 +9520,18 @@ export interface ApprovalSlackPostRow {
   binding: string | null
   notice_ts: string | null
   lang: string | null
+  content_hash?: string | null
 }
 
 export function recordApprovalSlackPost(p: {
   approvalId: string; channel: string; ts: string; textSha256: string; ownerUserId: string; botUserId: string
-  contentBasis?: string; reactionMode?: boolean; replyMode?: boolean; lang?: 'hu' | 'en'
+  contentBasis?: string; reactionMode?: boolean; replyMode?: boolean; lang?: 'hu' | 'en'; contentHash?: string | null
 }): boolean {
   return db.prepare(`
-    INSERT OR IGNORE INTO approval_slack_posts (approval_id, channel, ts, text_sha256, owner_user_id, bot_user_id, posted_at, content_basis, reaction_mode, reply_mode, lang)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO approval_slack_posts (approval_id, channel, ts, text_sha256, owner_user_id, bot_user_id, posted_at, content_basis, reaction_mode, reply_mode, lang, content_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(p.approvalId, p.channel, p.ts, p.textSha256, p.ownerUserId, p.botUserId, Math.floor(Date.now() / 1000),
-    p.contentBasis ?? null, p.reactionMode === false ? 0 : 1, p.replyMode === true ? 1 : 0, p.lang === 'en' ? 'en' : null).changes > 0
+    p.contentBasis ?? null, p.reactionMode === false ? 0 : 1, p.replyMode === true ? 1 : 0, p.lang === 'en' ? 'en' : null, p.contentHash ?? null).changes > 0
 }
 
 /**
@@ -8101,23 +9576,228 @@ export function decideApprovalFromSlack(p: {
   decidedByTs?: string | null; binding?: string | null
 }): { outcome: SlackDecisionOutcome; changed: boolean } {
   const now = Math.floor(Date.now() / 1000)
+  let res: { outcome: SlackDecisionOutcome; changed: boolean }
   try {
-    return db.transaction(() => {
+    res = db.transaction(() => {
       const closed = db.prepare(`
         UPDATE approval_slack_posts SET decided_at = ?, decision = ?, decided_by_ts = ?, binding = ?
         WHERE approval_id = ? AND decided_at IS NULL
       `).run(now, p.decision, p.decidedByTs ?? null, p.binding ?? null, p.approvalId).changes > 0
       if (!closed) return { outcome: 'already_decided' as const, changed: false }
-      const changed = db.prepare(`
-        UPDATE approvals SET status = ?, resolved_at = ?, resolved_by = ?
-        WHERE id = ? AND status = 'pending' AND (? = 'rejected' OR timeout_at IS NULL OR timeout_at > ?)
-      `).run(p.status, now, p.resolvedBy, p.approvalId, p.status, now).changes > 0
-      return { outcome: 'recorded' as const, changed }
+      // The Slack post binds the message text (checked before this call). AGENTCREATEPR3-1119: a hash-bound request's
+      // post also recorded the content hash it showed, and the decision is bound to it (agent_create).
+      const post = db.prepare('SELECT content_hash FROM approval_slack_posts WHERE approval_id = ?').get(p.approvalId) as { content_hash: string | null } | undefined
+      const core = decideApprovalInTx({ approvalId: p.approvalId, status: p.status, resolvedBy: p.resolvedBy, now,
+        ...(post?.content_hash ? { expectedContentHash: post.content_hash } : {}) })
+      return { outcome: 'recorded' as const, changed: core === 'decided' }
     })()
   } catch (err) {
     if (err instanceof Error && /UNIQUE constraint failed/.test(err.message)) return { outcome: 'reply_already_used', changed: false }
     throw err
   }
+  if (res.changed) runApprovalConsumer(p.approvalId)
+  return res
+}
+
+// AGENTCREATEPR3-1119: the Gromzo approval rows (see the table's comment).
+/** category: the approval's category, joined from approvals (VOICEACTION1204; null when the approval row is gone). */
+export interface ApprovalGromzoPost { approval_id: string; mxd_hash: string; spec_hash: string; state: string; posted_at: number; updated_at: number | null; note: string | null; category?: string | null }
+export function recordApprovalGromzoPost(approvalId: string, mxdHash: string, specHash: string): boolean {
+  return db.prepare('INSERT OR IGNORE INTO approval_gromzo_posts (approval_id, mxd_hash, spec_hash, state, posted_at) VALUES (?, ?, ?, ?, ?)')
+    .run(approvalId, mxdHash, specHash, 'pending', Math.floor(Date.now() / 1000)).changes > 0
+}
+/** The rows waiting for the owner's answer, their approval still pending. */
+export function pendingApprovalGromzoPosts(limit = 50): ApprovalGromzoPost[] {
+  return db.prepare(`
+    SELECT g.*, a.category AS category FROM approval_gromzo_posts g JOIN approvals a ON a.id = g.approval_id
+    WHERE g.state = 'pending' AND a.status = 'pending' ORDER BY g.posted_at ASC LIMIT ?
+  `).all(limit) as ApprovalGromzoPost[]
+}
+/** Rows a stopped server left between mxd's consume and the commit (swept at the watcher's start). */
+export function consumingApprovalGromzoPosts(): ApprovalGromzoPost[] {
+  return db.prepare("SELECT g.*, a.category AS category FROM approval_gromzo_posts g LEFT JOIN approvals a ON a.id = g.approval_id WHERE g.state = 'consuming' ORDER BY g.posted_at ASC").all() as ApprovalGromzoPost[]
+}
+export function getApprovalGromzoPost(approvalId: string): ApprovalGromzoPost | undefined {
+  return db.prepare('SELECT * FROM approval_gromzo_posts WHERE approval_id = ?').get(approvalId) as ApprovalGromzoPost | undefined
+}
+/** Moves the row from [from] to [to] (one step, compare-and-set): true when it moved. */
+export function moveApprovalGromzoPost(approvalId: string, from: string, to: string, note: string | null = null): boolean {
+  return db.prepare('UPDATE approval_gromzo_posts SET state = ?, updated_at = ?, note = COALESCE(?, note) WHERE approval_id = ? AND state = ?')
+    .run(to, Math.floor(Date.now() / 1000), note, approvalId, from).changes > 0
+}
+
+// APPROVALTGBOT1128: the approval bot's posts and offset (see the tables' comments).
+export interface ApprovalTelegramPost {
+  approval_id: string
+  chat_id: string
+  message_id: number
+  bot_id: string
+  owner_user_id: string
+  text_sha256: string
+  content_hash: string
+  approve_nonce_sha256: string
+  reject_nonce_sha256: string
+  markup_sha256: string
+  lang: string
+  posted_at: number
+  decided_at: number | null
+  decision: string | null
+  decided_by_update: number | null
+}
+
+export function recordApprovalTelegramPost(p: {
+  approvalId: string; chatId: string; messageId: number; botId: string; ownerUserId: string; textSha256: string
+  contentHash: string; approveNonceSha256: string; rejectNonceSha256: string; markupSha256: string; lang: string
+}): boolean {
+  return db.prepare(`
+    INSERT OR IGNORE INTO approval_telegram_posts (approval_id, chat_id, message_id, bot_id, owner_user_id, text_sha256, content_hash, approve_nonce_sha256, reject_nonce_sha256, markup_sha256, lang, posted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(p.approvalId, p.chatId, p.messageId, p.botId, p.ownerUserId, p.textSha256, p.contentHash, p.approveNonceSha256,
+    p.rejectNonceSha256, p.markupSha256, p.lang, Math.floor(Date.now() / 1000)).changes > 0
+}
+
+export function getApprovalTelegramPost(approvalId: string): ApprovalTelegramPost | undefined {
+  return db.prepare('SELECT * FROM approval_telegram_posts WHERE approval_id = ?').get(approvalId) as ApprovalTelegramPost | undefined
+}
+
+/** The post a click names: the bot that posted it, the chat and the message. Decided rows too (the caller says why). */
+export function getApprovalTelegramPostByMessage(botId: string, chatId: string, messageId: number): ApprovalTelegramPost | undefined {
+  return db.prepare('SELECT * FROM approval_telegram_posts WHERE bot_id = ? AND chat_id = ? AND message_id = ?')
+    .get(botId, chatId, messageId) as ApprovalTelegramPost | undefined
+}
+
+/** How many posts still wait for the owner (undecided, the request pending and not timed out): the poller asks Telegram
+ *  only while this is above zero. */
+export function countPendingApprovalTelegramPosts(): number {
+  const now = Math.floor(Date.now() / 1000)
+  const r = db.prepare(`
+    SELECT COUNT(*) AS n FROM approval_telegram_posts p JOIN approvals a ON a.id = p.approval_id
+    WHERE p.decided_at IS NULL AND a.status = 'pending' AND (a.timeout_at IS NULL OR a.timeout_at > ?)
+  `).get(now) as { n: number }
+  return r.n
+}
+
+export function getApprovalTelegramOffset(botId: string): number {
+  const r = db.prepare('SELECT next_offset FROM approval_telegram_state WHERE bot_id = ?').get(botId) as { next_offset: number } | undefined
+  return r?.next_offset ?? 0
+}
+
+/** Moves the offset forward only (a lower value is ignored): an update once read is never read again. */
+export function advanceApprovalTelegramOffset(botId: string, nextOffset: number): void {
+  db.prepare(`
+    INSERT INTO approval_telegram_state (bot_id, next_offset, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(bot_id) DO UPDATE SET next_offset = MAX(next_offset, excluded.next_offset), updated_at = excluded.updated_at
+  `).run(botId, nextOffset, Math.floor(Date.now() / 1000))
+}
+
+export type TelegramPostDecisionOutcome = ApprovalDecideOutcome | 'post_already_used' | 'update_already_used'
+
+/**
+ * One owner click on the server-posted Telegram message, in ONE transaction: the post row closes once (with the update
+ * that decided, unique per bot), and the request is resolved only while it is still pending, its content_hash still the
+ * one the post showed, and (for an approval) its timeout not passed. The caller has already checked the owner, the
+ * private chat, the posted message, its unchanged text and buttons, and the pressed button's nonce.
+ */
+export function decideApprovalFromTelegram(p: {
+  approvalId: string; status: 'approved' | 'rejected'; updateId: number; ownerUserId: string
+}): { outcome: TelegramPostDecisionOutcome; approval: Approval | undefined } {
+  const now = Math.floor(Date.now() / 1000)
+  let res: { outcome: TelegramPostDecisionOutcome; approval: Approval | undefined }
+  try {
+    res = db.transaction(() => {
+      const post = db.prepare('SELECT content_hash FROM approval_telegram_posts WHERE approval_id = ? AND decided_at IS NULL')
+        .get(p.approvalId) as { content_hash: string } | undefined
+      if (!post) return { outcome: 'post_already_used' as const, approval: getApproval(p.approvalId) }
+      // The post showed the owner this content_hash: the core decides only while the request still carries it.
+      const outcome: TelegramPostDecisionOutcome = decideApprovalInTx({
+        approvalId: p.approvalId, status: p.status, now, expectedContentHash: post.content_hash,
+        resolvedBy: approvalResolvedBy({ channel: 'telegram', mode: 'button', trail: [p.ownerUserId, String(p.updateId)] }),
+      })
+      db.prepare(`
+        UPDATE approval_telegram_posts SET decided_at = ?, decision = ?, decided_by_update = ?
+        WHERE approval_id = ? AND decided_at IS NULL
+      `).run(now, outcome === 'decided' ? p.status : `${p.status}:${outcome}`, p.updateId, p.approvalId)
+      return { outcome, approval: getApproval(p.approvalId) }
+    })()
+  } catch (err) {
+    if (err instanceof Error && /UNIQUE constraint failed/.test(err.message)) return { outcome: 'update_already_used', approval: getApproval(p.approvalId) }
+    throw err
+  }
+  if (res.outcome === 'decided') runApprovalConsumer(p.approvalId)
+  return res
+}
+
+// TEAMSAPPROVECARD1118: the Teams approval card rows (see the table's comment).
+export interface ApprovalTeamsCard {
+  approval_id: string
+  conversation_id: string
+  activity_id: string
+  owner_aad: string
+  content_hash: string
+  nonce_sha256: string
+  card_sha256: string
+  lang: string
+  posted_at: number
+  decided_at: number | null
+  decision: string | null
+  decided_activity_id: string | null
+  decided_by_aad: string | null
+}
+
+export function recordApprovalTeamsCard(p: {
+  approvalId: string; conversationId: string; activityId: string; ownerAad: string; contentHash: string
+  nonceSha256: string; cardSha256: string; lang: string
+}): void {
+  db.prepare(`
+    INSERT INTO approval_teams_cards (approval_id, conversation_id, activity_id, owner_aad, content_hash, nonce_sha256, card_sha256, lang, posted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(p.approvalId, p.conversationId, p.activityId, p.ownerAad, p.contentHash, p.nonceSha256, p.cardSha256, p.lang, Math.floor(Date.now() / 1000))
+}
+
+export function getApprovalTeamsCard(approvalId: string): ApprovalTeamsCard | undefined {
+  return db.prepare('SELECT * FROM approval_teams_cards WHERE approval_id = ?').get(approvalId) as ApprovalTeamsCard | undefined
+}
+
+export type TeamsCardDecisionOutcome = 'decided' | 'card_already_used' | 'not_pending' | 'expired' | 'content_changed'
+
+/**
+ * One owner click on the server-posted Teams card, in ONE transaction: the card row closes once (the click's activity
+ * id and the owner's object id recorded), and the request is resolved only while it is still pending, its content_hash
+ * still the one the card showed, and (for an approval) its timeout not passed. The caller has already checked the
+ * channel token, the tenant, the owner, the card binding and the nonce.
+ */
+export function decideApprovalFromTeams(p: {
+  approvalId: string; status: 'approved' | 'rejected'; activityId: string; ownerAad: string
+}): { outcome: TeamsCardDecisionOutcome; approval: Approval | undefined } {
+  const now = Math.floor(Date.now() / 1000)
+  const res = db.transaction(() => {
+    const card = db.prepare('SELECT content_hash FROM approval_teams_cards WHERE approval_id = ? AND decided_at IS NULL').get(p.approvalId) as { content_hash: string } | undefined
+    if (!card) return { outcome: 'card_already_used' as const, approval: getApproval(p.approvalId) }
+    // The card showed the owner this content_hash: the core decides only while the request still carries it.
+    const outcome: TeamsCardDecisionOutcome = decideApprovalInTx({
+      approvalId: p.approvalId, status: p.status, resolvedBy: approvalResolvedBy({ channel: 'teams', mode: 'card' }),
+      expectedContentHash: card.content_hash, now,
+    })
+    db.prepare(`
+      UPDATE approval_teams_cards SET decided_at = ?, decision = ?, decided_activity_id = ?, decided_by_aad = ?
+      WHERE approval_id = ? AND decided_at IS NULL
+    `).run(now, outcome === 'decided' ? p.status : `${p.status}:${outcome}`, p.activityId, p.ownerAad, p.approvalId)
+    return { outcome, approval: getApproval(p.approvalId) }
+  })()
+  if (res.outcome === 'decided') runApprovalConsumer(p.approvalId)
+  return res
+}
+
+/**
+ * Stamp the moment the owner notification left for the channel.
+ * Write-once: a later retry must not overwrite the first successful delivery,
+ * and a row that was never delivered must stay NULL rather than acquire a
+ * timestamp from some adjacent event.
+ */
+export function markApprovalNotified(id: string, at?: number): boolean {
+  const ts = at ?? Math.floor(Date.now() / 1000)
+  return db.prepare('UPDATE approvals SET notified_at = ? WHERE id = ? AND notified_at IS NULL')
+    .run(ts, id).changes > 0
 }
 
 // The CREATE path stamps the owner-notification message id onto the row
@@ -8238,8 +9918,10 @@ export const CATEGORY_CONSUME_MAX_WINDOW_S = 24 * 3600
 // by the send path (consumeApproval above / the gate), data_delete by the
 // memory DELETE route. The generic consume below never touches them, so a
 // tool cannot spend a letter's or a memory delete's approval by naming the
-// category in a generic call.
-export const SERVER_CONSUMED_CATEGORIES: readonly string[] = ['email_send', 'data_delete']
+// category in a generic call. schedule_change: its consumer applies the
+// proposal (schedule-change-approval.ts); the filing agent must not burn it.
+// voice_action: its consumer delivers the approved text (voice-action-approval.ts), the same way.
+export const SERVER_CONSUMED_CATEGORIES: readonly string[] = ['email_send', 'data_delete', 'schedule_change', 'voice_action']
 
 // Categories that are a STANDING decision, not a one-off permission: the owner's
 // LAST resolved decision on the anchor wins, and a later rejection revokes it
@@ -8303,7 +9985,7 @@ export function consumeCategoryApproval(params: {
 export interface ApprovalEvent {
   id: number
   approval_id: string
-  event: 'consumed' | 'consume_refused' | 'consumed_backfill'
+  event: 'consumed' | 'consume_refused' | 'consumed_backfill' | 'decided'
   reason: string | null
   actor: string | null
   ref: string | null

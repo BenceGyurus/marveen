@@ -71,7 +71,7 @@ const EXPECTED: Record<string, string[]> = {
     'persona-change-notify.py',
     // MARVEENGAPS1020 (c): WebSearch and WebFetch results reach the main agent
     // framed as untrusted content (an allowlisted host's text is still external).
-    'browser-content-notice.py @ WebSearch|WebFetch|mcp__(gmail|gmail-v2|google-calendar|google-drive|playwright)__.*',
+    'browser-content-notice.py @ WebSearch|WebFetch|^Read$|mcp__(gmail|gmail-v2|google-calendar|google-drive|playwright|stripe|claude_ai_Gmail|claude_ai_Google_Calendar|claude_ai_Google_Drive|claude_ai_Claude_Docs|Claude_Browser|claude-in-chrome|google-workspace)__.*',
   ],
   // A failed tool call fires PostToolUseFailure, never PostToolUse
   // (TOOLLOGVAKSIKER921): without this entry tool_call_log cannot hold a 0.
@@ -90,6 +90,7 @@ const EXPECTED: Record<string, string[]> = {
     'outgoing-copy-gate.py @ .*send_draft.*|.*update_draft.*|.*create_draft.*|.*reply_all.*|.*send_gmail_message.*|.*draft_gmail_message.*|.*[Gg][Mm][Aa][Ii][Ll].*send_message.*|.*[Gg][Mm][Aa][Ii][Ll].*reply.*|.*[Gg][Mm][Aa][Ii][Ll].*forward.*|.*send[-_]mail.*|.*send[-_]shared[-_]mailbox[-_]mail.*|.*send[-_]shared[-_]mailbox[-_]draft.*|.*send[-_]draft[-_]message.*|.*reply[-_]mail[-_]message.*|.*reply[-_]all[-_]mail[-_]message.*|.*forward[-_]mail[-_]message.*|.*reply[-_]shared[-_]mailbox[-_]mail.*|.*reply[-_]all[-_]shared[-_]mailbox[-_]mail.*|.*forward[-_]shared[-_]mailbox[-_]mail.*|.*forward[-_]calendar[-_]event.*|.*reply[-_]to[-_]group[-_]thread.*|.*draft[-_]email.*|.*create[-_]shared[-_]mailbox[-_]draft.*|.*create[-_]reply[-_]draft.*|.*create[-_]reply[-_]all[-_]draft.*|.*create[-_]forward[-_]draft.*|.*create[-_]shared[-_]mailbox[-_]reply[-_]draft.*|.*create[-_]shared[-_]mailbox[-_]reply[-_]all[-_]draft.*|.*create[-_]shared[-_]mailbox[-_]forward[-_]draft.*|.*update[-_]mail[-_]message.*|.*update[-_]shared[-_]mailbox[-_]message.*',
     'outgoing-copy-gate.py @ mcp__plugin_telegram_telegram__reply|mcp__plugin_telegram_telegram__edit_message',
     'outgoing-copy-gate.py @ mcp__plugin_discord_discord__reply|mcp__plugin_discord_discord__edit_message',
+    'outgoing-copy-gate.py @ mcp__plugin_slack-channel_slack__reply|mcp__plugin_slack-channel_slack__edit_message',
     'email-approval-gate.py @ Bash',
     'email-approval-gate.py @ .*send_email.*',
     'email-approval-gate.py @ .*manage_email.*',
@@ -110,9 +111,12 @@ const EXPECTED: Record<string, string[]> = {
     // internal error and bounded (two stops in a row, then the call passes),
     // so it cannot silence the channel or trap a session.
     'googlechat-thread-guard.py @ mcp__plugin_googlechat_googlechat__reply',
+    // WOOWEBHOOKGATE1130: a WooCommerce webhook's delivery_url must be on the host
+    // allowlist (store/woo-webhook-allowed-hosts.json); fail-closed tail.
+    'woo-webhook-egress-gate.mjs @ ^mcp__.*__(create|update)_webhook$',
   ],
-  Stop: ['marveen-commands.py', 'telegram-reply-guard.py', 'telegram_progress_clear.py', 'slack_progress_clear.py'],
-  StopFailure: ['ledger-turn-failure.py'],
+  Stop: ['marveen-commands.py', 'telegram-reply-guard.py', 'telegram_progress_clear.py', 'slack_progress_clear.py', 'login-lost-alert.py'],
+  StopFailure: ['ledger-turn-failure.py', 'login-lost-alert.py'],
   SessionStart: [
     'ledger-replay.py @ startup|resume|clear', 'taskstate-replay.py @ compact|resume|clear',
     'clear-replay.py @ clear', 'marveen-commands.py',
@@ -124,7 +128,8 @@ function commands(event: string): string[] {
   return (hooks[event] ?? []).flatMap((e) => e.hooks ?? []).map((h) => h.command ?? '')
 }
 
-const scriptOf = (command: string) => command.match(/scripts\/hooks\/([^/\s'"]+?\.(?:py|sh|mjs))/)?.[1] ?? ''
+// The gate's own script: a gate command names the launcher (gate-run.sh) first and the gate after it (HOOKFAILCLOSED1202).
+const scriptOf = (command: string) => command.match(/scripts\/hooks\/(?!gate-run\.sh)([^/\s'"]+?\.(?:py|sh|mjs))/)?.[1] ?? ''
 
 function scriptNames(event: string): Set<string> {
   return new Set(commands(event).map(scriptOf).filter(Boolean))
@@ -141,7 +146,8 @@ function groupDescriptors(event: string): string[] {
 // The keys this file uses today. A new key (a stray `id` or `description`, a
 // handler option nobody reviewed) has to be added here on purpose.
 const GROUP_KEYS = new Set(['matcher', 'hooks'])
-const HANDLER_KEYS = new Set(['type', 'command', 'timeout'])
+// onFailure: HOOKONFAILURE1203, "block" on every fail-closed gate (hook-onfailure-block.test.ts pins where).
+const HANDLER_KEYS = new Set(['type', 'command', 'timeout', 'onFailure'])
 
 describe('tracked .claude/settings.json hook anchor (#1305)', () => {
   it('registers exactly the expected script set per event', () => {
@@ -158,7 +164,7 @@ describe('tracked .claude/settings.json hook anchor (#1305)', () => {
     }
   })
 
-  it('uses only the reviewed hook keys (matcher group: matcher, hooks; handler: type, command, timeout)', () => {
+  it('uses only the reviewed hook keys (matcher group: matcher, hooks; handler: type, command, timeout, onFailure)', () => {
     for (const [event, entries] of Object.entries(hooks)) {
       entries.forEach((e, i) => {
         for (const k of Object.keys(e)) expect(GROUP_KEYS.has(k), `${event}[${i}] group key ${k}`).toBe(true)

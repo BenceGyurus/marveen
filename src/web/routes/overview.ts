@@ -50,9 +50,8 @@ export async function tryHandleOverview(ctx: RouteContext): Promise<boolean> {
     const total = subAgents.length + 1
 
     const db0 = getDb()
-    const memRow = db0.prepare("SELECT COUNT(*) as c, COUNT(DISTINCT category) as cats FROM memories").get() as { c: number; cats: number }
-    const memStats = { c: memRow.c }
-    const memCats = { c: memRow.cats }
+    const memStats = db0.prepare("SELECT COUNT(*) as c FROM memories").get() as { c: number }
+    const memCats = db0.prepare("SELECT COUNT(DISTINCT category) as c FROM memories").get() as { c: number }
 
     const startOfDay = new Date()
     startOfDay.setHours(0, 0, 0, 0)

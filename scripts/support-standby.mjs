@@ -4,7 +4,7 @@
 
 // src/support-standby-cli.ts
 import { randomUUID } from "node:crypto";
-import { accessSync as accessSync2, constants as constants6, readFileSync as readFileSync4, realpathSync as realpathSync2 } from "node:fs";
+import { accessSync as accessSync2, constants as constants7, readFileSync as readFileSync4, realpathSync as realpathSync2 } from "node:fs";
 import { join as join10 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -544,6 +544,7 @@ function parseSshdEffectiveConfig(text) {
   const ports = /* @__PURE__ */ new Set();
   const addresses = /* @__PURE__ */ new Set();
   const acceptEnv = [];
+  const hostKeys = [];
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     const space = line.indexOf(" ");
@@ -562,6 +563,8 @@ function parseSshdEffectiveConfig(text) {
       if (isIP2(address) !== (m[1] === void 0 ? 4 : 6)) return null;
       ports.add(port);
       addresses.add(address);
+    } else if (key === "hostkey") {
+      hostKeys.push(value);
     } else if (key === "acceptenv") {
       if (value.length === 0) return null;
       acceptEnv.push(...value.split(/\s+/));
@@ -591,7 +594,8 @@ function parseSshdEffectiveConfig(text) {
     forceCommand: seen.get("forcecommand"),
     acceptEnv,
     listenPorts: [...ports].sort((a, b) => a - b),
-    listenAddresses: [...addresses].sort()
+    listenAddresses: [...addresses].sort(),
+    hostKeys
   };
 }
 function isArrivalAddress(address) {
@@ -715,7 +719,8 @@ function assessSshd(input) {
   }
   if (!configs.every((c) => c.forceCommand === "none")) return refuse("force_command_set");
   if (!configs.every((c) => c.acceptEnv.every(acceptEnvPatternIsHarmless))) return refuse("accept_env_too_wide");
-  return { ok: true, version, keysFiles };
+  const hostKeyFiles = configs[0].hostKeys.filter((path) => path !== input.probeHostKey);
+  return { ok: true, version, keysFiles, listenPorts: ports, hostKeyFiles };
 }
 
 // src/support-access-sshd-run.ts
@@ -764,7 +769,7 @@ async function askSshd(input, deps) {
 async function askAll(base, hostKeyArgs, deps, keyPath) {
   const localAddresses = reachableLocalAddresses(deps.interfaceAddresses());
   let nonRootProof;
-  const refused = (answers2) => assessSshd({ ...base, localAddresses, answers: answers2, nonRootProof });
+  const refused = (answers2) => assessSshd({ ...base, localAddresses, answers: answers2, nonRootProof, probeHostKey: keyPath ?? void 0 });
   const ask = async (spec, extra = []) => {
     const connection = formatSshdConnectionSpec(spec);
     if (connection === null) return { spec, text: null };
@@ -928,8 +933,12 @@ import { join as join3, resolve } from "node:path";
 var REMOTE_PORT = 3420;
 var HOSTNAME_LABEL = "[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?";
 var HOSTNAME_RE = new RegExp(`^${HOSTNAME_LABEL}(?:\\.${HOSTNAME_LABEL})*\\.?$`);
-function restrictOptions(webPort = REMOTE_PORT) {
-  return `restrict,port-forwarding,permitopen="127.0.0.1:${webPort}",command="/bin/false"`;
+var PERMITLISTEN_PORT = 1;
+function listenLimitOption(listenLimit) {
+  return listenLimit ? `,permitlisten="127.0.0.1:${PERMITLISTEN_PORT}"` : "";
+}
+function restrictOptions(webPort = REMOTE_PORT, listenLimit = true) {
+  return `restrict,port-forwarding,permitopen="127.0.0.1:${webPort}"${listenLimitOption(listenLimit)},command="/bin/false"`;
 }
 var RESTRICT_OPTIONS = restrictOptions(REMOTE_PORT);
 
@@ -1617,6 +1626,7 @@ import {
   fsyncSync as fsyncSync3,
   lstatSync as lstatSync4,
   openSync as openSync4,
+  readdirSync as readdirSync2,
   readSync as readSync3,
   renameSync as renameSync3,
   unlinkSync as unlinkSync3,
@@ -1624,6 +1634,7 @@ import {
 } from "node:fs";
 import { join as join6 } from "node:path";
 var SUPPORT_GROUP_RECORD_FILE = "support-access.group";
+var SUPPORT_RUN_DIR = "support-access.run";
 var HEADER = "marveen-support-group 1";
 var RECORD_MODE = 384;
 var GROUP_RECORD_MAX_BYTES = 2048;
@@ -1770,6 +1781,23 @@ function removeGroupRecord(supportDir) {
   if (lstatOrNull4(target) !== null) throw new GroupRecordError("group_record_unsafe", "the record file is still there after the removal");
   return true;
 }
+function stopRunningDispatchers(supportDir) {
+  const dir = join6(supportDir, SUPPORT_RUN_DIR);
+  const st = lstatOrNull4(dir);
+  if (st === null || !st.isDirectory()) return 0;
+  let removed = 0;
+  for (const name of readdirSync2(dir)) {
+    if (!/^[0-9]{1,10}$/.test(name)) continue;
+    const target = join6(dir, name);
+    if (!lstatOrNull4(target)?.isFile()) continue;
+    try {
+      unlinkSync3(target);
+      removed++;
+    } catch {
+    }
+  }
+  return removed;
+}
 
 // src/support-kit.ts
 import { createHash as createHash2, randomBytes as randomBytes3 } from "node:crypto";
@@ -1783,7 +1811,7 @@ import {
   openSync as openSync5,
   readFileSync as readFileSync3,
   readSync as readSync4,
-  readdirSync as readdirSync2,
+  readdirSync as readdirSync3,
   renameSync as renameSync4,
   rmSync as rmSync2,
   statSync as statSync4,
@@ -2033,7 +2061,7 @@ async function writeKit(opts) {
   const kitDir = join7(supportDir, KIT_SUBFOLDER);
   return withKitLock(supportDir, tuning, () => {
     const cleaned = [];
-    for (const name of readdirSync2(supportDir).sort()) {
+    for (const name of readdirSync3(supportDir).sort()) {
       if (!LEFTOVER.test(name)) continue;
       rmSync2(join7(supportDir, name), { recursive: true, force: true });
       cleaned.push(name);
@@ -2077,6 +2105,119 @@ async function writeKit(opts) {
   });
 }
 
+// src/support-access-hostkey.ts
+import { closeSync as closeSync6, constants as constants5, fstatSync as fstatSync5, openSync as openSync6, readSync as readSync5 } from "node:fs";
+var DEFAULT_ED25519_HOST_KEY_PUB = "/etc/ssh/ssh_host_ed25519_key.pub";
+var HOST_KEY_PUB_MAX_BYTES = 4096;
+var SSH_KEYSCAN_PROGRAM = "/usr/bin/ssh-keyscan";
+var SUPPORT_HOST_KEY_SCAN_TIMEOUT_S = 5;
+var SUPPORT_HOST_KEY_SCAN_RUN_MS = 7e3;
+var SUPPORT_HOST_KEY_SCAN_ADDRESS = "127.0.0.1";
+var SUPPORT_HOST_KEY_PATH = "/support/v1/host-key";
+var SUPPORT_HOST_KEY_TIMEOUT_MS = 1e4;
+var SUPPORT_HOST_KEY_MAX_BODY_BYTES = 2048;
+var ED25519_TYPE = "ssh-ed25519";
+var ED25519_LINE = /^ssh-ed25519 ([A-Za-z0-9+/]{68})$/;
+function ed25519HostKey(text) {
+  const m = ED25519_LINE.exec(text);
+  if (m === null) return null;
+  const blob = Buffer.from(m[1], "base64");
+  if (blob.readUInt32BE(0) !== ED25519_TYPE.length || blob.subarray(4, 15).toString("latin1") !== ED25519_TYPE) return null;
+  if (blob.readUInt32BE(15) !== 32) return null;
+  return text;
+}
+function hostKeyFromKeyscan(stdout) {
+  let found = null;
+  for (const line of stdout.split("\n")) {
+    if (line === "" || line.startsWith("#")) continue;
+    const fields = line.split(" ");
+    if (fields.length !== 3 || fields[0] === "") return null;
+    const key = ed25519HostKey(fields[1] + " " + fields[2]);
+    if (key === null || found !== null) return null;
+    found = key;
+  }
+  return found;
+}
+async function scanOwnHostKey(port, run) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  try {
+    const out = await run(
+      SSH_KEYSCAN_PROGRAM,
+      ["-T", String(SUPPORT_HOST_KEY_SCAN_TIMEOUT_S), "-t", "ed25519", "-p", String(port), SUPPORT_HOST_KEY_SCAN_ADDRESS],
+      SUPPORT_HOST_KEY_SCAN_RUN_MS
+    );
+    return out.code === 0 ? hostKeyFromKeyscan(out.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+function confirmsAsRootFile(st) {
+  return st.isFile && st.uid === 0 && (st.mode & 18) === 0;
+}
+function readRootOwnedPub(path) {
+  let fd;
+  try {
+    fd = openSync6(path, constants5.O_RDONLY | constants5.O_NOFOLLOW | constants5.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync5(fd);
+    if (!confirmsAsRootFile({ uid: st.uid, mode: st.mode, isFile: st.isFile() })) return null;
+    const buf = Buffer.alloc(HOST_KEY_PUB_MAX_BYTES + 1);
+    let n = 0;
+    for (; ; ) {
+      const got = readSync5(fd, buf, n, buf.length - n, n);
+      if (got === 0) break;
+      n += got;
+      if (n > HOST_KEY_PUB_MAX_BYTES) return null;
+    }
+    return buf.subarray(0, n).toString("latin1");
+  } catch {
+    return null;
+  } finally {
+    closeSync6(fd);
+  }
+}
+function keyOfPub(text) {
+  const fields = text.replace(/\n$/, "").split(" ");
+  return fields.length < 2 ? null : ed25519HostKey(fields[0] + " " + fields[1]);
+}
+function hostKeyPubCandidates(hostKeyFiles) {
+  const out = hostKeyFiles.filter((p) => p.startsWith("/")).map((p) => p + ".pub");
+  out.push(DEFAULT_ED25519_HOST_KEY_PUB);
+  return [...new Set(out)];
+}
+async function readOwnHostKey(sshd, deps) {
+  const key = await scanOwnHostKey(sshd.listenPorts[0], deps.run);
+  if (key === null) return { kind: "missing" };
+  for (const path of hostKeyPubCandidates(sshd.hostKeyFiles)) {
+    let text;
+    try {
+      text = deps.readRootPub(path);
+    } catch {
+      text = null;
+    }
+    if (text !== null && keyOfPub(text) === key) return { kind: "ok", key };
+  }
+  return { kind: "unverified" };
+}
+async function sendSupportHostKey(input, transport) {
+  try {
+    const res = await transport({
+      origin: SUPPORT_SERVICE_ORIGIN,
+      path: SUPPORT_HOST_KEY_PATH,
+      body: JSON.stringify({ host_key: input.hostKey }),
+      timeoutMs: SUPPORT_HOST_KEY_TIMEOUT_MS,
+      maxBodyBytes: SUPPORT_HOST_KEY_MAX_BODY_BYTES,
+      bearer: input.token
+    });
+    return res.status === 200 ? "stored" : "not_stored";
+  } catch {
+    return "not_stored";
+  }
+}
+
 // src/support-kit-sources.ts
 var KIT_HASHES_FILE = "scripts/support-kit.sha256";
 var KIT_LAUNCHER_NAME = "support-access";
@@ -2102,7 +2243,7 @@ function parseKitHashes(text) {
 }
 
 // src/support-standby-enable.ts
-var SUPPORT_CONSENT_VERSION = 1;
+var SUPPORT_CONSENT_VERSION = 2;
 function utcSecond(d) {
   return d.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
@@ -2118,6 +2259,9 @@ async function enableSupportStandby(input, deps) {
   if (readSupportToken(deps.supportDir).kind !== "missing" || readGroupRecord(deps.supportDir).kind !== "missing") return no("already_on");
   const sshd = await deps.probeSshd(fromCidrs);
   if (!sshd.ok) return no(sshd.problem);
+  const own = await deps.readHostKey(sshd);
+  if (own.kind !== "ok") return no(own.kind === "missing" ? "host_key_missing" : "host_key_unverified");
+  const hostKey = own.key;
   const kit = verifyKit({ supportDir: deps.supportDir });
   if (!kit.ok) return no(kit.problem);
   if (kit.manifest.files[KIT_DISPATCHER_NAME] === void 0) return no("kit_mismatch");
@@ -2145,7 +2289,6 @@ async function enableSupportStandby(input, deps) {
       pinnedBlobs,
       grant: { keys: sortedKeys, fromCidrs, grantId, consentVersion: SUPPORT_CONSENT_VERSION, dispatchPath, sshd: sshd.version }
     });
-    return { ok: true, keys: sortedKeys.map((k) => k.name), lines: sortedKeys.length };
   } catch (err) {
     try {
       await revokeSupportLines({ sshDir: deps.sshDir, pinnedBlobs });
@@ -2163,6 +2306,8 @@ async function enableSupportStandby(input, deps) {
     if (err instanceof SupportLineError) return no("support_pins_invalid");
     return no("enable_write_failed");
   }
+  const sent = await sendSupportHostKey({ token: redeemed.token, hostKey }, deps.redeemTransport);
+  return { ok: true, keys: sortedKeys.map((k) => k.name), lines: sortedKeys.length, hostKey: sent };
 }
 async function disableSupportStandby(deps) {
   const pinnedBlobs = new Set(deps.pins.keys.map((k) => k.pub));
@@ -2185,10 +2330,44 @@ async function disableSupportStandby(deps) {
   } catch {
     recordFailed = true;
   }
+  try {
+    stopRunningDispatchers(deps.supportDir);
+  } catch {
+  }
   if (linesFailed) return { ok: false, problem: "lines_remain", removedLines };
   if (tokenFailed) return { ok: false, problem: "token_remains", removedLines };
   if (recordFailed) return { ok: false, problem: "record_remains", removedLines };
   return { ok: true, removedLines };
+}
+
+// src/support-consent-text.ts
+import { createHash as createHash3 } from "node:crypto";
+var SUPPORT_CONSENT_LAUNCHER_LANG = "hu";
+var SUPPORT_CONSENT_TEXTS = {
+  1: null,
+  2: {
+    hu: "Mit tehet\xFCnk a g\xE9peden\nA bel\xE9p\xE9s alatt a Marveen csapata, munkat\xE1rsaink \xE9s AI-\xFCgyn\xF6keink, mindent megtehetnek a g\xE9peden, ami a hiba felt\xE1r\xE1s\xE1hoz \xE9s kijav\xEDt\xE1s\xE1hoz sz\xFCks\xE9ges: parancsokat futtathatnak, f\xE1jlokat \xE9s be\xE1ll\xEDt\xE1sokat olvashatnak \xE9s m\xF3dos\xEDthatnak, \xE9s \xFAjraind\xEDthatj\xE1k a Marveent \xE9s a szolg\xE1ltat\xE1sait. Azzal a felhaszn\xE1l\xF3val dolgozunk, amelyikkel a Marveened fut; enn\xE9l t\xF6bb jogot nem szerz\xFCnk. Ha a Marveened rendszergazdak\xE9nt (root) fut, mi is \xEDgy l\xE9p\xFCnk be. A g\xE9peden futtatott parancsokkal csak a hib\xE1t keress\xFCk \xE9s jav\xEDtjuk; a helyi h\xE1l\xF3zatodon l\xE9v\u0151 m\xE1s eszk\xF6z\xF6kh\xF6z nem ny\xFAlunk.\nEgy kapcsolaton legfeljebb 60 percig adhatunk ki parancsot; ut\xE1na \xFAjat csak egy munkat\xE1rsunk nyithat, a saj\xE1t fizikai kulcs\xE1val.\nMit l\xE1tunk\nMindent, amit a jav\xEDt\xE1shoz meg kell n\xE9zn\xFCnk a g\xE9peden: a Marveen napl\xF3it, be\xE1ll\xEDt\xE1sait \xE9s adatait, ha kell, a t\xE1rolt hozz\xE1f\xE9r\xE9si kulcsokat \xE9s a besz\xE9lget\xE9seid r\xE9szleteit is, azt is, amit te vagy a partnereid a csatorn\xE1idra \xEDrtatok.\nAmit a jav\xEDt\xE1s k\xF6zben l\xE1tunk, kitakarva t\xE1roljuk: a munka r\xE9szletes lefoly\xE1s\xE1t legfeljebb 30 napig.\nNyom \xE9s ellen\u0151rz\xE9s\nMinden lefuttatott parancs napl\xF3z\xF3dik a g\xE9peden. A bel\xE9p\xE9sekr\u0151l sz\xF3l\xF3 napl\xF3t 12 h\xF3napig \u0151rizz\xFCk. Az engedett bel\xE9p\xE9sekr\u0151l e-mailt kapsz.\nA hozz\xE1f\xE9r\xE9st a Profil oldaladon egy kattint\xE1ssal b\xE1rmikor lez\xE1rhatod; az \xE9ppen fut\xF3 m\u0171velet ezut\xE1n m\xE9g befejez\u0151dhet, \xFAjat nem ind\xEDthatunk.",
+    en: "What we can do on your machine\nWhile we are signed in, the Marveen team, our staff and our AI agents, can do whatever is needed on your machine to find and fix the problem: run commands, read and change files and settings, and restart Marveen and its services. We work as the user your Marveen runs as; we do not gain any further rights. If your Marveen runs as the system administrator (root), we sign in that way too. We use the commands on your machine only to find and fix the problem; we do not touch other devices on your local network.\nOn one connection we can issue commands for at most 60 minutes; after that only a staff member can open a new one, with their own physical key.\nWhat we see\nWhatever we need to look at on your machine to fix the problem: Marveen's logs, settings and data, and if needed the stored access keys and the details of your conversations, including what you or your partners wrote on your channels.\nWhat we see while fixing is stored with secrets masked: the detailed record of the work for at most 30 days.\nRecord and control\nEvery command we run is logged on your machine. We keep the record of sign-ins for 12 months. You get an e-mail about allowed sign-ins.\nYou can lock access with one click on your Profile page at any time; an operation already running may still finish, but we cannot start a new one."
+  }
+};
+function approved(version, lang) {
+  if (!Object.prototype.hasOwnProperty.call(SUPPORT_CONSENT_TEXTS, version)) return void 0;
+  const byLang = SUPPORT_CONSENT_TEXTS[version];
+  if (byLang === null) return null;
+  const text = byLang[lang];
+  return typeof text === "string" && text.length > 0 ? text : null;
+}
+function supportConsentText(version, lang = SUPPORT_CONSENT_LAUNCHER_LANG) {
+  const text = approved(version, lang);
+  if (text === void 0) return { ok: false, problem: "consent_invalid" };
+  if (text === null) return { ok: false, problem: "consent_text_unset" };
+  return { ok: true, text: text.endsWith("\n") ? text : text + "\n" };
+}
+function supportConsentSha256(version, lang) {
+  if (lang === null) return null;
+  const text = approved(version, lang);
+  if (typeof text !== "string") return null;
+  return createHash3("sha256").update(Buffer.from(text, "utf8")).digest("hex");
 }
 
 // src/support-standby.ts
@@ -2252,12 +2431,16 @@ function formatSupportStatus(report) {
     "standby=" + report.standby.state,
     "standby_keys=" + (report.standby.keys.length === 0 ? "none" : report.standby.keys.join(",")),
     // The launcher takes the version it shows and passes to enable from here (Samu 78475, Geri 78479).
-    "consent_version=" + SUPPORT_CONSENT_VERSION
+    "consent_version=" + SUPPORT_CONSENT_VERSION,
+    // which text that version is, in the language the launcher shows it (RUFLOIDEAS1115, Samu 79440 / 79453);
+    // the launcher does not read these two
+    "consent_lang=" + SUPPORT_CONSENT_LAUNCHER_LANG,
+    "consent_sha256=" + (supportConsentSha256(SUPPORT_CONSENT_VERSION, SUPPORT_CONSENT_LAUNCHER_LANG) ?? "none")
   ].join("\n") + "\n";
 }
 
 // src/support-kit-install.ts
-import { accessSync, constants as constants5, closeSync as closeSync6, fstatSync as fstatSync5, lstatSync as lstatSync6, openSync as openSync6, readSync as readSync5, statSync as statSync5 } from "node:fs";
+import { accessSync, constants as constants6, closeSync as closeSync7, fstatSync as fstatSync6, lstatSync as lstatSync6, openSync as openSync7, readSync as readSync6, statSync as statSync5 } from "node:fs";
 import { join as join9 } from "node:path";
 var SUPPORT_DIR_IN_HOME = ".marveen/support";
 var KIT_SOURCE_MAX_BYTES = KIT_FILE_MAX_BYTES;
@@ -2266,23 +2449,23 @@ var SAFE_ABSOLUTE_PATH4 = /^\/[A-Za-z0-9._/-]+$/;
 function readTreeFile(path, max) {
   let fd;
   try {
-    fd = openSync6(path, constants5.O_RDONLY | constants5.O_NOFOLLOW | constants5.O_NONBLOCK);
+    fd = openSync7(path, constants6.O_RDONLY | constants6.O_NOFOLLOW | constants6.O_NONBLOCK);
   } catch {
     return null;
   }
   try {
-    if (!fstatSync5(fd).isFile()) return null;
+    if (!fstatSync6(fd).isFile()) return null;
     const buf = Buffer.alloc(max + 1);
     let n = 0;
     for (; ; ) {
-      const got = readSync5(fd, buf, n, buf.length - n, n);
+      const got = readSync6(fd, buf, n, buf.length - n, n);
       if (got === 0) break;
       n += got;
       if (n > max) return null;
     }
     return buf.subarray(0, n);
   } finally {
-    closeSync6(fd);
+    closeSync7(fd);
   }
 }
 async function installKit(input) {
@@ -2299,7 +2482,7 @@ async function installKit(input) {
   if (!rootIsFolder) throw new KitError("kit_input_invalid", "the install root is not a folder");
   try {
     if (!statSync5(nodePath).isFile()) throw new Error("not a file");
-    accessSync(nodePath, constants5.X_OK);
+    accessSync(nodePath, constants6.X_OK);
   } catch {
     throw new KitError("kit_input_invalid", "the node path is not an executable file");
   }
@@ -2317,17 +2500,6 @@ async function installKit(input) {
     files.push({ name: source.name, content, sha256: stored.get(source.name), executable: source.executable });
   }
   return writeKit({ supportDir, files, installRoot, nodePath, nodeMin: SUPPORT_ROUTINE_MIN_NODE_MAJOR, release, ...tuning });
-}
-
-// src/support-consent-text.ts
-var SUPPORT_CONSENT_TEXTS = {
-  1: null
-};
-function supportConsentText(version) {
-  const text = Object.prototype.hasOwnProperty.call(SUPPORT_CONSENT_TEXTS, version) ? SUPPORT_CONSENT_TEXTS[version] : void 0;
-  if (text === void 0) return { ok: false, problem: "consent_invalid" };
-  if (text === null || text.length === 0) return { ok: false, problem: "consent_text_unset" };
-  return { ok: true, text: text.endsWith("\n") ? text : text + "\n" };
 }
 
 // src/support-standby-cli.ts
@@ -2366,7 +2538,7 @@ function createStatusDeps(account = currentLoginUser()) {
     probeSshd: (fromCidrs) => probeSshd({ fromCidrs }, createSshdProbeDeps(account)),
     isExecutable: (path) => {
       try {
-        accessSync2(path, constants6.X_OK);
+        accessSync2(path, constants7.X_OK);
         return true;
       } catch {
         return false;
@@ -2396,6 +2568,7 @@ function createStandbyDeps(account = currentLoginUser(), moduleUrl = import.meta
     sshDir: join10(account.home, ".ssh"),
     pins: { keys: SUPPORT_KEYS, fromCidrs: SUPPORT_FROM_CIDRS },
     probeSshd: (fromCidrs) => probeSshd({ fromCidrs }, createSshdProbeDeps(account)),
+    readHostKey: (sshd) => readOwnHostKey(sshd, { run: createSshdProbeDeps(account).run, readRootPub: readRootOwnedPub }),
     redeemTransport: createHttpsRedeemTransport(),
     now: () => /* @__PURE__ */ new Date(),
     newGrantId: () => randomUUID(),
@@ -2445,7 +2618,7 @@ async function runSupportCli(argv, io, deps) {
       io.err("enable: refused: " + done.problem + "\n");
       return 1;
     }
-    io.out("standby=on\nstandby_keys=" + done.keys.join(",") + "\nsupport_lines=" + done.lines + "\nlogins=refused_by_this_release\n");
+    io.out("standby=on\nstandby_keys=" + done.keys.join(",") + "\nsupport_lines=" + done.lines + "\nhost_key=" + done.hostKey + "\nlogins=refused_by_this_release\n");
     return 0;
   }
   if (argv.length === 3 && argv[0] === "consent-text" && argv[1] === "--consent" && /^[1-9][0-9]{0,3}$/.test(argv[2])) {

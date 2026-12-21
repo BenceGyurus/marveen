@@ -1,13 +1,18 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { resolveCliBinary, SAFE_MODEL_ID_RX, type CliType } from '../cli-providers.js'
+import { resolveCliBinary, resolveHeadroomWrap, SAFE_MODEL_ID_RX, type CliType } from '../cli-providers.js'
 import { stripCliModelPrefix } from '../cli-detector.js'
-import { STORE_DIR } from '../config.js'
+import { MAIN_AGENT_ID, STORE_DIR } from '../config.js'
 import { logger } from '../logger.js'
+import { atomicWriteFileSync } from './atomic-write.js'
 import { fleetGovernor, type TurnPriority } from './fleet-governor.js'
+import { prepareHeadlessHandoff } from './headless-context.js'
+import { readContextTokensFromProjectDir } from './active-model.js'
+import { readEnvFile } from '../env.js'
+import { detectsAlternateUsageLimit } from '../model-fallback.js'
 
 export interface HeadlessAgentConfig {
   name: string
@@ -34,13 +39,13 @@ export interface HeadlessAgentState {
   startedAt: number
   lastTurnAt: number | null
   turnStartedAt: number | null
-  status: 'idle' | 'working' | 'queued' | 'stopped'
+  status: 'idle' | 'working' | 'stopped'
   turnCount: number
   threadId: string | null
   hasPriorTurn: boolean
-  activeChild: ChildProcess | null
   logLines: string[]
   lastError: string | null
+  quotaReached?: boolean
 }
 
 const MAX_LOG_LINES = 200
@@ -79,7 +84,7 @@ function savePersistedSession(name: string, threadId: string | null, hasPriorTur
     mkdirSync(dirname(SESSIONS_FILE), { recursive: true, mode: 0o700 })
     const all = loadPersistedSessions()
     all[name] = { ...(threadId ? { threadId } : {}), hasPriorTurn }
-    writeFileSync(SESSIONS_FILE, JSON.stringify(all, null, 2) + '\n', { mode: 0o600 })
+    atomicWriteFileSync(SESSIONS_FILE, JSON.stringify(all, null, 2) + '\n', { mode: 0o600 })
   } catch (err) {
     logger.debug({ err, name }, 'headless-runner: failed to persist session state')
   }
@@ -104,6 +109,8 @@ export function buildHeadlessChildEnv(
   delete env.CLAUDE_CODE_OAUTH_TOKEN
   delete env.ANTHROPIC_API_KEY
   delete env.TELEGRAM_BOT_TOKEN
+  env.MARVEEN_HEADLESS_TELEGRAM = '1'
+  delete env.BASH_EGRESS_AGENT_VENDOR_HOSTS
   if (!overrides.TELEGRAM_STATE_DIR) delete env.TELEGRAM_STATE_DIR
   env.NO_COLOR = '1'
   env.TERM = 'dumb'
@@ -131,6 +138,7 @@ export function buildHeadlessTurnSpec(opts: {
   threadId: string | null
   hasPriorTurn: boolean
   telegramStateDir?: string
+  disableTelegram?: boolean
 }): HeadlessTurnSpec {
   const safeModel = opts.cleanModel && SAFE_MODEL_ID_RX.test(opts.cleanModel) ? opts.cleanModel : ''
 
@@ -138,6 +146,8 @@ export function buildHeadlessTurnSpec(opts: {
     const args: string[] = []
     if (opts.telegramStateDir) {
       args.push('-c', 'mcp_servers.marveen_telegram.env_vars=["MARVEEN_HEADLESS_TELEGRAM","TELEGRAM_STATE_DIR"]')
+    } else if (opts.disableTelegram) {
+      args.push('-c', 'mcp_servers.marveen_telegram.enabled=false')
     }
     args.push('exec')
     if (opts.threadId) {
@@ -182,36 +192,17 @@ export function buildHeadlessTurnSpec(opts: {
   return { bin: opts.bin, args, stdinText: null, tempPromptFile: null }
 }
 
-function killProcessGroup(child: ChildProcess): void {
-  const pid = child.pid
-  if (!pid) return
+function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (!child.pid) return
   try {
-    if (process.platform !== 'win32') {
-      process.kill(-pid, 'SIGTERM')
-    } else {
-      child.kill('SIGTERM')
-    }
+    if (process.platform === 'win32') child.kill(signal)
+    else process.kill(-child.pid, signal)
   } catch { /* already dead */ }
-
-  const forceTimer = setTimeout(() => {
-    try {
-      if (process.platform !== 'win32') {
-        process.kill(-pid, 'SIGKILL')
-      } else {
-        child.kill('SIGKILL')
-      }
-    } catch { /* already dead */ }
-  }, 3000)
-  if (typeof forceTimer.unref === 'function') forceTimer.unref()
 }
 
 export function registerHeadlessAgent(cfg: HeadlessAgentConfig): HeadlessAgentState {
   const existing = byName.get(cfg.name)
-  if (existing && existing.activeChild) {
-    killProcessGroup(existing.activeChild)
-    existing.activeChild = null
-  }
-  fleetGovernor.cancelAgent(cfg.name)
+  if (existing) unregisterHeadlessAgent(cfg.name)
 
   const persisted = cfg.fresh ? {} : (loadPersistedSessions()[cfg.name] ?? {})
   const cleanModel = stripCliModelPrefix(cfg.model)
@@ -237,7 +228,6 @@ export function registerHeadlessAgent(cfg: HeadlessAgentConfig): HeadlessAgentSt
     turnCount: 0,
     threadId: cfg.fresh ? null : (persisted.threadId ?? null),
     hasPriorTurn: cfg.fresh ? false : Boolean(persisted.hasPriorTurn),
-    activeChild: null,
     logLines: [
       `[${new Date().toISOString()}] Headless ${cfg.cliType} agent ready (model: ${cleanModel || cfg.model}, dir: ${cfg.dir})`,
     ],
@@ -258,10 +248,6 @@ export function unregisterHeadlessAgent(name: string): boolean {
   const state = byName.get(name)
   if (!state) return false
   fleetGovernor.cancelAgent(name)
-  if (state.activeChild) {
-    killProcessGroup(state.activeChild)
-    state.activeChild = null
-  }
   state.status = 'stopped'
   sessionToName.delete(state.session)
   byName.delete(name)
@@ -302,14 +288,14 @@ export function captureHeadlessPane(session: string): string | null {
   const st = getHeadlessAgentState(session)
   if (!st) return null
 
-  const isBusy = st.status === 'working' || st.status === 'queued' || fleetGovernor.isAgentActiveOrQueued(st.name)
+  const isBusy = st.status === 'working' || fleetGovernor.isAgentActiveOrQueued(st.name)
   const queuePos = fleetGovernor.getAgentQueuePosition(st.name)
   const elapsed = st.turnStartedAt ? `${Math.round((Date.now() - st.turnStartedAt) / 1000)}s` : null
   const stateLabel = st.status === 'working'
     ? `running ${elapsed ?? '0s'}`
     : queuePos > 0
       ? `queued #${queuePos}`
-      : 'idle (0 MB RAM)'
+      : 'idle'
 
   const header = `[headless · ${st.cliType} · ${st.cleanModel || st.model} · turns: ${st.turnCount} · ${stateLabel}]`
   const tail = st.logLines.slice(-60).join('\n')
@@ -335,6 +321,7 @@ function parseCodexJsonlLine(line: string, state: HeadlessAgentState, textOut: s
       return
     }
     if (ev.type === 'error' && typeof ev.message === 'string') {
+      if (detectsAlternateUsageLimit(ev.message)) state.quotaReached = true
       appendLog(state, `[error] ${ev.message}`)
     }
   } catch {
@@ -347,52 +334,85 @@ export async function runOneHeadlessTurn(
   prompt: string,
   opts: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<{ ok: boolean; text: string; error?: string }> {
+  if (opts.signal?.aborted || state.status === 'stopped') {
+    return { ok: false, text: '', error: 'Turn aborted' }
+  }
   const bin = resolveCliBinary(state.cliType)
   if (!bin) {
+    state.status = 'idle'
     const err = `${state.cliType} binary not found on PATH`
     state.lastError = err
     appendLog(state, `[error] ${err}`)
     return { ok: false, text: '', error: err }
   }
 
+  const env = buildHeadlessChildEnv(process.env, state.env)
+  let handoff: string | null = null
+  if (state.hasPriorTurn && state.lastTurnAt !== null && byName.get(state.name) === state) {
+    const settings = readEnvFile(['MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES', 'MARVEEN_HEADLESS_ROTATE_TOKENS'])
+    const idleMinutes = Number(env.MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES ?? settings.MARVEEN_HEADLESS_IDLE_ROTATE_MINUTES)
+    const tokenLimit = Number(env.MARVEEN_HEADLESS_ROTATE_TOKENS ?? settings.MARVEEN_HEADLESS_ROTATE_TOKENS)
+    const now = Date.now()
+    if (Number.isFinite(idleMinutes) && idleMinutes > 0 && Number.isSafeInteger(tokenLimit) && tokenLimit > 0
+      && now - state.lastTurnAt >= idleMinutes * 60_000) {
+      handoff = prepareHeadlessHandoff({
+        directory: state.dir, now, lastTurnAt: state.lastTurnAt, tokenLimit, idleMinutes,
+        contextTokens: readContextTokensFromProjectDir(state.dir),
+      })
+    }
+  }
   const spec = buildHeadlessTurnSpec({
     cliType: state.cliType,
     bin,
     cleanModel: state.cleanModel,
-    prompt,
+    prompt: handoff ? `${handoff}\n\n${prompt}` : prompt,
     skipPermissions: state.skipPermissions,
-    threadId: state.threadId,
-    hasPriorTurn: state.hasPriorTurn,
+    threadId: handoff ? null : state.threadId,
+    hasPriorTurn: !handoff && state.hasPriorTurn,
     telegramStateDir: state.telegramStateDir,
+    disableTelegram: !state.telegramStateDir,
   })
 
   const timeoutMs = opts.timeoutMs ?? (Number(process.env.MARVEEN_HEADLESS_TURN_TIMEOUT_MS) || DEFAULT_TURN_TIMEOUT_MS)
-  const env = buildHeadlessChildEnv(process.env, state.env)
+  const wrapper = resolveHeadroomWrap(state.cliType, {
+    env,
+    hasCustomBaseUrl: Boolean(state.cliType === 'codex' ? env.OPENAI_BASE_URL : env.GEMINI_API_BASE),
+  })
+  let executable = spec.bin
+  let args = spec.args
+  if (wrapper) {
+    env.PATH = `${dirname(spec.bin)}${delimiter}${env.PATH ?? ''}`
+    executable = wrapper.bin
+    args = ['wrap', wrapper.target, '--', ...args]
+  }
 
   state.status = 'working'
   state.turnStartedAt = Date.now()
   state.lastError = null
+  state.quotaReached = false
   appendLog(state, `> ${prompt.split('\n')[0]?.slice(0, 140) ?? '(prompt)'}`)
 
   return new Promise((resolve) => {
-    let settled = false
+    let failure: string | undefined
+    let forceTimer: ReturnType<typeof setTimeout> | undefined
+    const previousThreadId = state.threadId
+    if (handoff) {
+      state.threadId = null
+      appendLog(state, '[context] Started a fresh session with HANDOFF.md')
+    }
     const textChunks: string[] = []
     let stdoutBuf = ''
 
-    const child = spawn(spec.bin, spec.args, {
+    const child = spawn(executable, args, {
       cwd: state.dir,
       env,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     })
-    state.activeChild = child
 
     const cleanup = () => {
       if (spec.tempPromptFile) {
         try { rmSync(spec.tempPromptFile, { force: true }) } catch { /* ignore */ }
-      }
-      if (state.activeChild === child) {
-        state.activeChild = null
       }
       state.turnStartedAt = null
       state.lastTurnAt = Date.now()
@@ -401,36 +421,19 @@ export async function runOneHeadlessTurn(
       }
     }
 
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      killProcessGroup(child)
-      cleanup()
-      const err = `Headless turn timed out after ${Math.round(timeoutMs / 1000)}s`
-      state.lastError = err
-      appendLog(state, `[timeout] ${err}`)
-      resolve({ ok: false, text: textChunks.join('\n').trim(), error: err })
-    }, timeoutMs)
-    if (typeof timer.unref === 'function') timer.unref()
-
-    const onAbort = () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      killProcessGroup(child)
-      cleanup()
-      resolve({ ok: false, text: textChunks.join('\n').trim(), error: 'Turn aborted' })
+    const terminate = (reason: string) => {
+      if (forceTimer) return
+      failure = reason
+      signalProcessGroup(child, 'SIGTERM')
+      forceTimer = setTimeout(() => signalProcessGroup(child, 'SIGKILL'), 3000)
+      forceTimer.unref()
     }
-    if (opts.signal) {
-      if (opts.signal.aborted) {
-        onAbort()
-        return
-      }
-      opts.signal.addEventListener('abort', onAbort, { once: true })
-    }
+    const timer = setTimeout(() => terminate(`Headless turn timed out after ${Math.round(timeoutMs / 1000)}s`), timeoutMs)
+    timer.unref()
+    const onAbort = () => terminate('Turn aborted')
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      const str = chunk.toString('utf-8')
+    child.stdout?.setEncoding('utf8').on('data', (str: string) => {
       if (state.cliType === 'codex') {
         stdoutBuf += str
         let nl = stdoutBuf.indexOf('\n')
@@ -446,54 +449,44 @@ export async function runOneHeadlessTurn(
       }
     })
 
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const str = chunk.toString('utf-8').trim()
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      const str = chunk.trim()
+      if (str.split('\n').some(detectsAlternateUsageLimit)) state.quotaReached = true
       if (str) appendLog(state, `[stderr] ${str}`)
     })
 
-    child.on('error', (err) => {
-      if (settled) return
-      settled = true
+    child.on('error', (err) => { failure ??= err.message })
+    child.stdin?.on('error', (err) => { failure ??= err.message })
+    child.once('close', (code) => {
       clearTimeout(timer)
-      opts.signal?.removeEventListener('abort', onAbort)
-      cleanup()
-      state.lastError = err.message
-      appendLog(state, `[error] ${err.message}`)
-      resolve({ ok: false, text: textChunks.join('\n').trim(), error: err.message })
-    })
-
-    child.on('close', (code) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
+      if (forceTimer) {
+        clearTimeout(forceTimer)
+        signalProcessGroup(child, 'SIGKILL')
+      }
       opts.signal?.removeEventListener('abort', onAbort)
       if (state.cliType === 'codex' && stdoutBuf.trim()) {
         parseCodexJsonlLine(stdoutBuf.trim(), state, textChunks)
       }
+      if (code !== 0) failure ??= `Exited with code ${code}`
       state.turnCount++
-      state.hasPriorTurn = true
-      savePersistedSession(state.name, state.threadId, state.hasPriorTurn)
-      cleanup()
-      const ok = code === 0
-      if (!ok) {
-        state.lastError = `Exited with code ${code}`
-        appendLog(state, `[exit] code=${code}`)
+      if (failure) {
+        state.threadId = previousThreadId
+        state.lastError = failure
+        appendLog(state, `[error] ${failure}`)
       } else {
+        state.quotaReached = false
+        state.hasPriorTurn = true
+        if (byName.get(state.name) === state) savePersistedSession(state.name, state.threadId, true)
         appendLog(state, `[done] turn #${state.turnCount} complete`)
       }
+      cleanup()
       resolve({
-        ok,
-        text: textChunks.join('\n').trim(),
-        ...(ok ? {} : { error: `Exited with code ${code}` }),
+        ok: failure === undefined,
+        text: textChunks.join(state.cliType === 'codex' ? '\n' : '').trim(),
+        ...(failure ? { error: failure } : {}),
       })
     })
-
-    if (spec.stdinText !== null && child.stdin) {
-      child.stdin.write(spec.stdinText)
-      child.stdin.end()
-    } else {
-      child.stdin?.end()
-    }
+    child.stdin?.end(spec.stdinText ?? undefined)
   })
 }
 
@@ -506,10 +499,7 @@ export function enqueueHeadlessPrompt(
   if (!st) {
     return Promise.resolve({ ok: false, text: '', error: `Headless session not found: ${session}` })
   }
-  if (st.status === 'idle') {
-    st.status = 'queued'
-  }
-  const priority = opts.priority ?? (st.name === 'marveen' ? 'critical' : 'high')
+  const priority = opts.priority ?? (st.name === MAIN_AGENT_ID ? 'critical' : 'high')
   return fleetGovernor.enqueue({
     agentKey: st.name,
     priority,
@@ -537,16 +527,15 @@ export async function runHeadlessWorkerTurn(opts: {
     model: opts.model,
     cleanModel,
     dir: opts.dir,
-    skipPermissions: true,
+    skipPermissions: false,
     env: {},
     startedAt: Math.floor(Date.now() / 1000),
     lastTurnAt: null,
     turnStartedAt: null,
-    status: 'queued',
+    status: 'idle',
     turnCount: 0,
     threadId: null,
     hasPriorTurn: false,
-    activeChild: null,
     logLines: [],
     lastError: null,
   }

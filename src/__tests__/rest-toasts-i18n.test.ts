@@ -4,7 +4,8 @@
 // terminal input toasts. They were Hungarian strings ("Hiba: …", "Hangbeállítás mentve", "URL masolva"),
 // or English ones on the terminal, so the dashboard showed them in one language whatever it was set to.
 // After the earlier blocks (#2754, #2771, #2792) no toast in app.js is a string literal any more; the
-// file-wide checks below keep it that way. The real handlers run here against the real t().
+// file-wide checks below keep it that way. The real handlers run here against the real t(). The skill
+// import's own fallback ('Import hiba', when the server sends no error) followed in a review follow-up.
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 
@@ -72,18 +73,21 @@ describe('no toast in app.js is a hardcoded string any more', () => {
   it('no showToast() or thrown error falls back to a Hungarian literal', () => {
     const hits = APP.split('\n').map((l, i) => [i + 1, l.trim()] as const)
       .filter(([, l]) => /showToast\(|throw new Error\(/.test(l))
-      .filter(([, l]) => /'[^']*[áéíóöőúüű][^']*'|'(Hiba|Ismeretlen|Sikertelen)\b/i.test(l))
+      // A Hungarian word anywhere in the literal, not only at its start ('Import hiba' got past that).
+      .filter(([, l]) => /'[^']*[áéíóöőúüű][^']*'|'[^']*\b(Hiba|Ismeretlen|Sikertelen)\b[^']*'/i.test(l))
     expect(hits).toEqual([])
   })
 
   it('the seven error toasts use the "<common.error>: <message>" pattern', () => {
     for (const [name, src] of Object.entries(ERROR_SITES)) {
-      expect(src, name).toContain("showToast(`${t('common.error')}: ${err.message}`)")
+      // the kind (toast-kinds.test.ts) may follow; the text is what this pins
+      expect(src, name).toMatch(/showToast\(`\$\{t\('common\.error'\)\}: \$\{err\.message\}`(, 'error')?\)/)
       expect(src, name).not.toContain('Hiba')
     }
   })
 
-  it('the five fallbacks without a server error read "<error>: <failed>"', () => {
+  it('the six fallbacks without a server error read "<error>: <failed>"', () => {
+    expect(ERROR_SITES.importSkill).toContain("throw new Error(err.error || t('common.failed'))")
     const save = ERROR_SITES.saveSchedule
     expect(save.match(/throw new Error\(err\.error \|\| t\('common\.failed'\)\)/g)).toHaveLength(2)
     expect(ERROR_SITES.saveConnector).toContain("throw new Error(err.error || t('common.failed'))")
@@ -124,6 +128,28 @@ describe('the handlers speak the dashboard language', () => {
     expect(await run(async () => { throw new Error('net') })).toEqual([t('common.error_save')])
   })
 
+  it.each([
+    ['hu', 'Hiba: Sikertelen'],
+    ['en', 'Error: Failed'],
+  ] as const)('the skill import refused without a server error (%s)', async (lang, want) => {
+    async function run(reply: Record<string, unknown>) {
+      const toasts: string[] = []
+      const part = { hidden: false }
+      const btn = { disabled: false, querySelector: () => part }
+      const handler = new Function('skillModalScope', 'skillFile', 'currentAgent', 'document', 'FormData', 'fetch', 'agentApiName', 'showToast', 't', 'closeModal', 'skillModalOverlay', 'loadGlobalSkills', 'loadSkills', `return ${ERROR_SITES.importSkill}`)(
+        'global', { name: 'x.zip' }, null, { getElementById: () => btn }, class { append() {} },
+        async () => ({ ok: false, json: async () => reply }), () => 'anna', (m: string) => { toasts.push(m) }, makeT(lang),
+        () => {}, null, () => {}, () => {},
+      ) as () => Promise<void>
+      await handler()
+      expect(btn.disabled).toBe(false)
+      return toasts
+    }
+    expect(await run({})).toEqual([want])
+    // A server error text still goes through as it is.
+    expect(await run({ error: 'bad zip' })).toEqual([want.replace(/: .*/, ': bad zip')])
+  })
+
   it.each(['hu', 'en'] as const)('the autonomy level: a refusal without a server error (%s)', async (lang) => {
     const t = makeT(lang)
     const toasts: string[] = []
@@ -152,7 +178,7 @@ describe('the handlers speak the dashboard language', () => {
     ['hu', 'Hiba: Ismeretlen'],
     ['en', 'Error: Unknown'],
   ] as const)('the memory import refused without a server error (%s)', async (lang, want) => {
-    expect(MEM_IMPORT).toContain("showToast(`${t('common.error')}: ${data.error || t('common.unknown')}`)")
+    expect(MEM_IMPORT).toContain("showToast(`${t('common.error')}: ${data.error || t('common.unknown')}`, 'error')")
     const t = makeT(lang)
     // Without a server error the toast is the two keys joined, as the line above builds it.
     expect(`${t('common.error')}: ${t('common.unknown')}`).toBe(want)
@@ -186,13 +212,13 @@ describe('the handlers speak the dashboard language', () => {
 
   it('the terminal keystroke with the input off says so through its key', () => {
     const i = APP.indexOf('if (!terminalInputEnabled) {')
-    expect(APP.slice(i, i + 400)).toContain("showToast(t('terminal.input_off'))")
+    expect(APP.slice(i, i + 400)).toContain("showToast(t('terminal.input_off'), 'warn')")
   })
 
   it('the auth URL copy, the .mcp.json save and the voice install error use their keys', () => {
-    expect(APP).toContain("navigator.clipboard.writeText(url).then(() => showToast(t('common.toast.copied')))")
+    expect(APP).toContain("navigator.clipboard.writeText(url).then(() => showToast(t('common.toast.copied'), 'success'))")
     const mcp = APP.slice(APP.indexOf("document.getElementById('saveMcpJsonBtn')"))
-    expect(mcp.slice(0, mcp.indexOf('\n})\n'))).toContain("showToast(t('agents.mcp_json_saved'))")
-    expect(APP).toContain("showToast(t('agents.voice.install_error'))")
+    expect(mcp.slice(0, mcp.indexOf('\n})\n'))).toContain("showToast(t('agents.mcp_json_saved'), 'success')")
+    expect(APP).toContain("showToast(t('agents.voice.install_error'), 'error')")
   })
 })

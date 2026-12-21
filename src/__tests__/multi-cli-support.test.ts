@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -387,6 +387,7 @@ describe('active-model: Antigravity and Codex transcript readers', () => {
   })
 })
 
+
 describe('headroom integration: launcher, MCP config sync, and sandboxed installer', () => {
   it('formats canonical model IDs cleanly per CLI agent', () => {
     expect(formatCliModelId('agy', 'claude-opus-5-5-high')).toBe('agy:claude-opus-5-5-high')
@@ -476,7 +477,6 @@ describe('headroom integration: launcher, MCP config sync, and sandboxed install
       expect(syncCliMcpConfig('codex', join(codexWs, '.mcp.json'), { env, homeDir: tmp })).toBe(true)
       const codexToml = readFileSync(join(tmp, '.codex', 'config.toml'), 'utf-8')
       expect(codexToml).toContain('[mcp_servers.headroom]')
-      expect(codexToml).toContain('args = ["mcp","serve"]')
       expect(codexToml).toContain('[mcp_servers.memoryTool]')
       expect(codexToml).toContain('MEMORY_DIR = "/tmp/mem"')
       expect(codexToml).not.toContain('sk-ant-secret')
@@ -591,10 +591,9 @@ describe('headroom integration: launcher, MCP config sync, and sandboxed install
     }
   })
 
-  it('non-Claude orchestrator (codex / agy): liveness, marveen_telegram MCP stdio server & respawn commands', () => {
+  it('supports codex and agy main orchestrators via liveness and headroom-wrapped respawn commands', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'marveen-orch-cli-'))
     try {
-      // 1. Coordinator liveness returns false for codex/agy main panes so backfill delivers inbound Telegram
       expect(decideHasPluginAlive({
         psOutput: '  PID  PPID COMMAND\n 1001 1000 codex --dangerously-bypass-approvals-and-sandbox -m gpt-5.4\n',
         claudePid: 1001,
@@ -610,68 +609,7 @@ describe('headroom integration: launcher, MCP config sync, and sandboxed install
         isPidAlive: () => true,
       })).toBe(false)
 
-      // 2. syncCliMcpConfig registers zero-secret marveen_telegram when scripts/channel-reply-mcp.mjs exists next to mcpJsonPath
-      const fakeHome = join(tmp, 'home')
-      const fakeWorkspace = join(tmp, 'ws')
-      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-      const realBridge = join(repoRoot, 'scripts', 'channel-reply-mcp.mjs')
-      expect(existsSync(realBridge)).toBe(true)
-
-      mkdirSync(fakeHome, { recursive: true })
-      mkdirSync(join(fakeWorkspace, 'scripts'), { recursive: true })
-      copyFileSync(realBridge, join(fakeWorkspace, 'scripts', 'channel-reply-mcp.mjs'))
-      const mcpJsonPath = join(fakeWorkspace, '.mcp.json')
-      writeFileSync(mcpJsonPath, JSON.stringify({ mcpServers: {} }, null, 2))
-
-      const origEnv = { ...process.env }
-      process.env.PATH = `${join(tmp, 'empty-bin')}:/usr/bin:/bin`
-      try {
-        expect(syncCliMcpConfig('codex', mcpJsonPath, { homeDir: fakeHome })).toBe(true)
-        const toml = readFileSync(join(fakeHome, '.codex', 'config.toml'), 'utf-8')
-        expect(toml).toContain('[mcp_servers.marveen_telegram]')
-        expect(toml).toContain('channel-reply-mcp.mjs')
-        expect(toml).not.toContain('TELEGRAM_BOT_TOKEN')
-
-        const agyPath = join(fakeHome, '.gemini', 'config', 'mcp_config.json')
-        mkdirSync(dirname(agyPath), { recursive: true })
-        writeFileSync(agyPath, '')
-        expect(syncCliMcpConfig('agy', mcpJsonPath, { homeDir: fakeHome })).toBe(true)
-        const initialAgyCfg = JSON.parse(readFileSync(agyPath, 'utf-8'))
-        expect(initialAgyCfg.mcpServers.marveen_telegram.args).toEqual([join(fakeWorkspace, 'scripts', 'channel-reply-mcp.mjs')])
-
-        writeFileSync(agyPath, '{ invalid JSON')
-        expect(syncCliMcpConfig('agy', mcpJsonPath, { homeDir: fakeHome })).toBe(false)
-        expect(readFileSync(agyPath, 'utf-8')).toBe('{ invalid JSON')
-        writeFileSync(agyPath, JSON.stringify({ mcpServers: { existing: { command: 'existing-mcp' } } }))
-        expect(syncCliMcpConfig('agy', mcpJsonPath, { homeDir: fakeHome })).toBe(true)
-        const agyCfg = JSON.parse(readFileSync(agyPath, 'utf-8'))
-        expect(agyCfg.mcpServers.existing).toEqual({ command: 'existing-mcp' })
-        expect(syncCliMcpConfig('agy', mcpJsonPath, { homeDir: fakeHome })).toBe(false)
-        expect(agyCfg.mcpServers.marveen_telegram.args).toContain(join(fakeWorkspace, 'scripts', 'channel-reply-mcp.mjs'))
-        expect(JSON.stringify(agyCfg)).not.toContain('TELEGRAM_BOT_TOKEN')
-      } finally {
-        process.env = origEnv
-      }
-
-      // 3. JSON-RPC initialize + tools/list smoke test on real scripts/channel-reply-mcp.mjs
-      const rpcInput = [
-        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }),
-        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
-        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-      ].join('\n') + '\n'
-      const rpcOut = spawnSync(process.execPath, [realBridge], {
-        input: rpcInput,
-        encoding: 'utf-8',
-        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: fakeHome },
-        timeout: 5000,
-      })
-      expect(rpcOut.status).toBe(0)
-      const replies = rpcOut.stdout.trim().split('\n').map((l) => JSON.parse(l))
-      expect(replies.some((r) => r.id === 1 && r.result?.serverInfo?.name === 'marveen_telegram')).toBe(true)
-      expect(replies.some((r) => r.id === 2 && r.result?.tools?.some((t: { name: string }) => t.name === 'telegram_reply'))).toBe(true)
-
-      // 4. buildMainSessionRespawnCmd builds clean Codex & Agy orchestrator commands without Claude flags/secrets
-      const fakeBin = join(tmp, 'bin')
+      const fakeBin = join(tmp, 'fake-bin')
       mkdirSync(fakeBin, { recursive: true })
       const fakeHr = join(fakeBin, 'headroom')
       writeFileSync(

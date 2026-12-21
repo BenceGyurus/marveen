@@ -17,7 +17,7 @@ vi.mock('../logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
 }))
 
-import { initDatabase, getDb, clearMemoryCache } from '../db.js'
+import { initDatabase, getDb, clearMemoryCache, recallByDateRange, searchAgentMemories } from '../db.js'
 import { tryHandleRecall } from '../web/routes/recall.js'
 import { toBudapestTs } from '../date-range.js'
 import type { RouteContext } from '../web/routes/types.js'
@@ -157,6 +157,19 @@ describe('bounded memory recall tasks', () => {
     const { body } = await recall(path)
     expect(body.memories.map((m: any) => m.content)).toEqual([decision])
     expect(body.hasMore).toEqual({ logs: false, memories: false })
+  })
+
+  it('keeps stored vectors while returning recall and search rows without the vector payload', () => {
+    const vector = '[0.1,0.2,0.3]'
+    getDb().prepare("UPDATE memories SET embedding = ? WHERE content LIKE '%tomatoes'").run(vector)
+    for (const result of [
+      recallByDateRange(DAY_ISO, DAY_ISO, 'agent-a', { query: 'tomatoes' }).memories,
+      searchAgentMemories('agent-a', 'tomatoes'),
+    ]) {
+      expect(result).toHaveLength(1)
+      expect(result[0]).toMatchObject({ content: 'plain control memory about tomatoes', embedding: null })
+    }
+    expect(getDb().prepare("SELECT embedding FROM memories WHERE content LIKE '%tomatoes'").get()).toEqual({ embedding: vector })
   })
 
   it('counts shared memories as visible when reporting remaining matches', async () => {

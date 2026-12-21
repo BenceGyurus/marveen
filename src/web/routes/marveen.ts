@@ -11,10 +11,12 @@ import { readMarveenTelegramConfig, readMarveenDiscordConfig, readMarveenSlackCo
 import { readConfiguredMainModel, hardRestartMarveenChannels } from '../channel-monitor.js'
 import { mainChannelUnconfigured } from '../main-channel-configured.js'
 import { gateManualRestart, MANUAL_RESTART_FORCE_HINT, wantsForceRestart } from '../manual-restart-gate.js'
+import { scheduleMainRestartWake, wantsMainRestartWake } from '../restart-wake.js'
 import { readFileOr } from '../agent-config.js'
 import { nicknameFor } from '../team-nicknames.js'
 import { parseMultipart } from '../multipart.js'
 import { readBody, json, jsonMaybeGzip, serveFile } from '../http-helpers.js'
+import { serveContainedFile } from '../safe-file.js'
 import { MAIN_CHANNELS_SESSION } from '../main-agent.js'
 import { readActiveModelFromProjectDir, readAltCliActiveModel, readContextTokensFromProjectDir } from '../active-model.js'
 import { readAutoRestartConfig } from '../auto-restart-store.js'
@@ -38,6 +40,11 @@ function getActiveMarveenModel(): string {
   if (configuredCli !== 'claude') {
     return readAltCliActiveModel(PROJECT_ROOT) ?? configured
   }
+  // configDirFor, not the host default: when the channels session runs on its
+  // own CLAUDE_CONFIG_DIR, the default root holds a pre-migration transcript
+  // that still parses, so the card would show a model the session stopped
+  // using. Display, not a decision -- but a wrong number here is what makes
+  // someone trust the wrong root elsewhere.
   const claudeActive = readActiveModelFromProjectDir(PROJECT_ROOT, undefined, configDirFor(MAIN_AGENT_ID))
   return claudeActive ?? readAltCliActiveModel(PROJECT_ROOT) ?? configured ?? 'unknown'
 }
@@ -67,10 +74,11 @@ export function buildMarveenIdentityCore(
   }
 }
 
-// CORPAVATAR1024 (owner decision 2026-10-18): the bot's and the owner's portraits stay
-// public (auth-gate exempts these two GETs), but no other website may embed them. The
-// dashboard and the Bridge webview load them by a relative URL, from the dashboard's own
-// origin, which same-origin allows; another site's <img> is refused by the browser.
+// CORPAVATAR1024 (owner decision 2026-10-18): no other website may embed the bot's or the
+// owner's portrait. The bot's stays public (auth-gate exempts that GET); the owner's needs a
+// login since AVATARSROUTE1203. The dashboard and the Bridge webview load them by a relative
+// URL, from the dashboard's own origin, which same-origin allows; another site's <img> is
+// refused by the browser.
 const AVATAR_CORP = 'same-origin'
 
 export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promise<boolean> {
@@ -207,21 +215,26 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
     }
     updateEnvFile({ MAIN_AGENT_MODEL: nextModel })
     prepareWorkspaceForCli(PROJECT_ROOT, cliType)
-    const restartRes = hardRestartMarveenChannels()
+    const restartRes = await hardRestartMarveenChannels()
     json(res, { ok: true, model: nextModel, cliType, restarting: restartRes.ok, ...(restartRes.ok ? {} : { restartError: restartRes.error }) })
     return true
   }
 
   if (path === '/api/marveen/restart' && method === 'POST') {
     // A kezi restart nem vagja el a futo turnt. Beragadt fo-agensnel csak explicit {"force": true} atlepi a kaput.
-    const force = wantsForceRestart(await readBody(req))
+    const restartBody = await readBody(req)
+    const force = wantsForceRestart(restartBody)
     if (force) logger.warn({ route: '/api/marveen/restart' }, 'manual main restart forced past the pane gate')
     if (!force) {
       const gate = await gateManualRestart(MAIN_CHANNELS_SESSION)
       if (!gate.allow) { json(res, { error: 'restart-blocked', reason: gate.reason, hint: MANUAL_RESTART_FORCE_HINT }, 409); return true }
     }
-    const result = hardRestartMarveenChannels()
+    const result = await hardRestartMarveenChannels()
     if (!result.ok) { json(res, { error: result.error || 'Restart failed' }, 500); return true }
+    // MAINRESTARTWAKE1115: the fresh session gets no prompt from anyone, so a restart that took
+    // owes it one wake ({"wake": false} switches it off). Only here, after ok: a refused or failed
+    // restart left the old session as it was. See restart-wake.ts.
+    if (wantsMainRestartWake(restartBody)) scheduleMainRestartWake(MAIN_AGENT_ID, MAIN_CHANNELS_SESSION, join(PROJECT_ROOT, 'HANDOFF.md'))
     json(res, { ok: true })
     return true
   }
@@ -234,10 +247,11 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
     // busts via the frontend avatar epoch).
     for (const ext of ['.png', '.jpg', '.jpeg', '.webp']) {
       const p = join(PROJECT_ROOT, 'store', `marveen-avatar${ext}`)
-      if (existsSync(p)) { serveFile(req, res, p, { cacheSeconds: 3600 }); return true }
+      // AVATARSROUTE1203: a public route, so only a real image file under store/ goes out (no symlink, no hard link)
+      if (existsSync(p)) { serveContainedFile(req, res, join(PROJECT_ROOT, 'store'), p, 'image', { cacheSeconds: 3600 }); return true }
     }
     const fallback = join(webDir, 'avatars', '01_robot.png')
-    if (existsSync(fallback)) { serveFile(req, res, fallback, { cacheSeconds: 3600 }); return true }
+    if (existsSync(fallback)) { serveContainedFile(req, res, join(webDir, 'avatars'), fallback, 'image', { cacheSeconds: 3600 }); return true }
     res.writeHead(404); res.end()
     return true
   }
@@ -253,7 +267,7 @@ export async function tryHandleMarveen(ctx: RouteContext, webDir: string): Promi
     res.setHeader('Cross-Origin-Resource-Policy', AVATAR_CORP)
     for (const ext of ['.png', '.jpg', '.jpeg', '.webp']) {
       const p = join(PROJECT_ROOT, 'store', `owner-avatar${ext}`)
-      if (existsSync(p)) { serveFile(req, res, p); return true }
+      if (existsSync(p)) { serveContainedFile(req, res, join(PROJECT_ROOT, 'store'), p, 'image'); return true }
     }
     res.writeHead(404); res.end()
     return true

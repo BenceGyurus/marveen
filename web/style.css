@@ -1,4 +1,4 @@
-/* === Anthropic Design Tokens === */
+/* === Marveen design tokens === */
 :root {
   --bg: #faf9f5;
   --bg-card: #ffffff;
@@ -8,17 +8,18 @@
   --bg-code: #f0eee6;
   --text: #141413;
   --text-secondary: #30302e;
-  --text-muted: #87867f;
-  /* Dimmed body text that still has to be READ, not just noticed: transcript
-     metadata, notes, action lines. Distinct from --text-muted, which sits at
-     3.5:1 on this background and is fine for a label next to something else,
-     but not for a line someone has to follow. Measured 5.4:1 here. GH #426. */
+  --text-muted: #68675f;
+  /* Metadata and transcript notes remain readable on the stone surfaces. */
   --text-dim: #68675f;
   --border: #d1cfc5;
   --border-focus: #d97757;
   --accent: #d97757;
   --accent-hover: #c46849;
+  --accent-foreground: #9c452c;
   --accent-soft: rgba(217, 119, 87, 0.1);
+  /* Text and icons drawn ON an --accent background. White in both shipped
+     themes; a custom theme with a light accent sets a dark value (GH #2868). */
+  --on-accent: #fff;
   --danger: #bf4d43;
   --danger-soft: rgba(191, 77, 67, 0.12);
   --danger-hover: #a8413a;
@@ -28,11 +29,35 @@
   --info-soft: rgba(106, 155, 204, 0.12);
   --shadow-sm: none;
   --shadow-md: 0 2px 8px rgba(20, 20, 19, 0.05);
-  --shadow-lg: 0 6px 20px rgba(20, 20, 19, 0.08);
+  --shadow-lg: 0 6px 20px rgba(20, 20, 19, 0.12);
   --radius: 8px;
   --radius-sm: 6px;
   --radius-lg: 10px;
   --transition: 0.15s ease;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --mono: var(--font-mono);
+  --fg: var(--text);
+  --text-primary: var(--text);
+  --muted: var(--text-muted);
+  --muted-foreground: var(--text-muted);
+  --primary: var(--accent);
+  --warning: #8a640f;
+  --warn: var(--warning);
+  --accent-warning: var(--warning);
+  --error: var(--danger);
+  --bg-main: var(--bg);
+  --bg-primary: var(--bg);
+  --bg-secondary: var(--bg-input);
+  --bg-elevated: var(--bg-card);
+  --bg-hover: var(--bg-card-hover);
+  --bg-subtle: var(--bg-code);
+  --bg2: var(--bg-input);
+  --sidebar-bg: var(--bg-card);
+  --surface: var(--bg-card);
+  --surface-2: var(--bg-input);
+  --surface-hover: var(--bg-card-hover);
+  --border-light: var(--border);
 }
 
 [data-theme="dark"] {
@@ -44,13 +69,19 @@
   --bg-code: #262624;
   --text: #faf9f5;
   --text-secondary: #b0aea5;
-  --text-muted: #73726c;
-  --text-dim: #9a9890;   /* 6.4:1 on --bg. See the light-theme note. */
+  --text-muted: #a4a299;
+  --text-dim: #a4a299;
   --border: #3d3d3a;
+  --accent-foreground: #e5a18a;
+  --warning: #dfb958;
   --shadow-sm: none;
   --shadow-md: 0 2px 8px rgba(0,0,0,0.22);
   --shadow-lg: 0 6px 20px rgba(0,0,0,0.32);
 }
+
+/* Custom themes keep control of --accent and --on-accent. The new foreground
+   follows their accent unless they supply their own accessible text color. */
+[data-theme="custom"] { --accent-foreground: var(--accent); }
 
 /* === Reset === */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -77,11 +108,12 @@ html, body { max-width: 100%; overflow-x: clip; }
  * the dark content colour, which is the larger part of the page anyway. */
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  font-family: var(--font-sans);
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
   min-height: 100vh;
+  min-height: 100dvh;
   transition: background var(--transition), color var(--transition);
   font-size: 15px;
   display: grid;
@@ -94,6 +126,7 @@ body {
   top: 0;
   align-self: start;
   height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
@@ -115,6 +148,7 @@ body {
   right: -1px;
   bottom: 100%;
   height: 100vh;
+  height: 100dvh;
   background: var(--bg-card);
   border-right: 1px solid var(--border);
   pointer-events: none;
@@ -128,7 +162,7 @@ body {
  * off the right edge of a phone viewport. */
 .mobile-topbar { display: none; }
 .sidebar-backdrop { display: none; }
-@media (max-width: 768px) {
+@media (max-width: 1100px) {
   body { grid-template-columns: 1fr; }
   .mobile-topbar {
     display: flex;
@@ -151,6 +185,7 @@ body {
     right: 0;
     bottom: 100%;
     height: 100vh;
+    height: 100dvh;
     background: var(--bg-card);
     pointer-events: none;
   }
@@ -173,10 +208,11 @@ body {
     width: 240px;
     max-width: 82vw;
     transform: translateX(-100%);
+    visibility: hidden;
     transition: transform 0.25s ease;
     box-shadow: var(--shadow-lg);
   }
-  .sidebar.open { transform: translateX(0); }
+  .sidebar.open { transform: translateX(0); visibility: visible; }
   .sidebar-backdrop {
     display: block;
     position: fixed;
@@ -188,7 +224,7 @@ body {
     transition: opacity 0.25s ease;
   }
   .sidebar-backdrop.open { opacity: 1; pointer-events: auto; }
-  main { max-width: 100%; padding: 16px 14px 48px; overflow-x: hidden; }
+  body main { max-width: 100%; padding: 20px 20px 48px; }
   .activity-list { grid-template-columns: 1fr; }
   .activity-tail { max-height: clamp(140px, 35vh, 320px); }
 }
@@ -252,7 +288,7 @@ body {
 .sb-link .sb-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .sb-link:hover { color: var(--text); background: var(--accent-soft); }
 .sb-link.active { color: var(--text); background: var(--accent-soft); }
-.sb-link.active svg { color: var(--accent); }
+.sb-link.active svg { color: var(--accent-foreground); }
 .sb-badge { margin-left: auto; }
 
 /* === Collapsible sidebar groups === */
@@ -332,7 +368,7 @@ header {
   color: var(--text);
   letter-spacing: -0.01em;
 }
-.logo svg { color: var(--accent); }
+.logo svg { color: var(--accent-foreground); }
 
 nav { display: flex; gap: 4px; }
 
@@ -346,7 +382,7 @@ nav { display: flex; gap: 4px; }
   transition: all var(--transition);
 }
 .nav-link:hover { color: var(--text); background: var(--accent-soft); }
-.nav-link.active { color: var(--accent); background: var(--accent-soft); }
+.nav-link.active { color: var(--accent-foreground); background: var(--accent-soft); }
 
 .updates-badge {
   display: inline-block;
@@ -465,9 +501,9 @@ nav { display: flex; gap: 4px; }
   cursor: pointer;
   transition: border-color var(--transition), transform var(--transition);
 }
-.team-node:hover { border-color: var(--accent); transform: translateY(-1px); }
-.team-node.main { background: var(--accent-soft); border-color: var(--accent); }
-.team-node.leader { border-color: var(--accent); }
+.team-node:hover { border-color: var(--accent-foreground); transform: translateY(-1px); }
+.team-node.main { background: var(--accent-soft); border-color: var(--accent-foreground); }
+.team-node.leader { border-color: var(--accent-foreground); }
 /* Live "working" state, same signal and green as the Activity page's left
    border. Declared after .main/.leader so an active main or leader shows the
    working colour rather than its role accent. */
@@ -487,7 +523,7 @@ nav { display: flex; gap: 4px; }
 .team-node.team-draggable { cursor: grab; }
 .team-node.team-dragging { opacity: 0.45; cursor: grabbing; }
 .team-node.team-drop-target {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   border-style: dashed;
   background: var(--accent-soft);
   transform: translateY(-1px);
@@ -555,10 +591,14 @@ nav { display: flex; gap: 4px; }
   cursor: pointer;
   transition: all var(--transition);
 }
-.theme-toggle:hover { color: var(--text); border-color: var(--accent); }
+.theme-toggle:hover { color: var(--text); border-color: var(--accent-foreground); }
 
 [data-theme="light"] .icon-moon { display: none; }
 [data-theme="dark"] .icon-sun { display: none; }
+/* Third toggle state, only reachable when store/custom-theme.css exists (GH #2868). */
+.theme-toggle .icon-custom { display: none; }
+[data-theme="custom"] .icon-sun, [data-theme="custom"] .icon-moon { display: none; }
+[data-theme="custom"] .theme-toggle .icon-custom { display: inline; }
 
 /* === Main === */
 main {
@@ -582,8 +622,8 @@ main {
   min-width: 0;
 }
 
-.page-header { margin-bottom: 32px; }
-.page-header h1 { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; }
+.page-header { margin-bottom: 24px; }
+.page-header h1 { font-size: clamp(1.5rem, 1.2rem + 1vw, 1.75rem); font-weight: 600; letter-spacing: -0.02em; }
 .subtitle { color: var(--text-muted); font-size: 14px; margin-top: 4px; }
 
 /* === Overview page === */
@@ -698,7 +738,7 @@ main {
 
 .overview-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   gap: 14px;
   margin-bottom: 20px;
 }
@@ -709,7 +749,7 @@ main {
   background: var(--bg-card);
   transition: border-color var(--transition);
 }
-.overview-stat:hover { border-color: var(--accent); }
+.overview-stat:hover { border-color: var(--accent-foreground); }
 .overview-stat-label {
   font-size: 12px;
   color: var(--text-muted);
@@ -740,7 +780,7 @@ main {
 /* === Projects overview === */
 .projects-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 14px;
 }
 .project-card-progress {
@@ -808,7 +848,7 @@ main {
 /* Overview token card: one row per agent, bar = share of the busiest agent. */
 .overview-token-card { margin-top: 14px; }
 .overview-token-more { text-decoration: none; }
-.overview-token-more:hover { color: var(--accent); }
+.overview-token-more:hover { color: var(--accent-foreground); }
 .overview-tokens { display: flex; flex-direction: column; gap: 10px; }
 .overview-token-row { display: grid; grid-template-columns: 120px 1fr auto; gap: 4px 12px; align-items: center; }
 .overview-token-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -844,7 +884,7 @@ main {
   cursor: pointer;
   transition: border-color var(--transition);
 }
-.overview-agent:hover { border-color: var(--accent); }
+.overview-agent:hover { border-color: var(--accent-foreground); }
 .overview-agent.main { background: var(--accent-soft); }
 .overview-agent-avatar {
   width: 32px;
@@ -974,6 +1014,7 @@ main {
   grid-template-columns: repeat(auto-fit, minmax(var(--kanban-col-min), 1fr));
   gap: 12px;
   min-height: calc(100vh - 160px);
+  min-height: calc(100dvh - 160px);
 }
 /* Both the flat board and the swimlane board carry .kanban-board; an
    explicit [hidden] override is required because the unconditional
@@ -1052,7 +1093,7 @@ main {
   transition: all var(--transition);
   line-height: 1;
 }
-.kanban-add-btn:hover { background: var(--accent-soft); color: var(--accent); }
+.kanban-add-btn:hover { background: var(--accent-soft); color: var(--accent-foreground); }
 
 .kanban-col-body {
   flex: 1;
@@ -1105,7 +1146,7 @@ main {
 .kanban-drop-target.drag-over {
   background: var(--accent-soft);
   border-style: solid;
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   color: var(--text);
 }
 
@@ -1134,7 +1175,7 @@ main {
   background: color-mix(in oklch, var(--accent) 15%, transparent);
   border: 1px solid color-mix(in oklch, var(--accent) 30%, transparent);
   border-radius: 5px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   cursor: pointer;
   font-size: 11px;
   line-height: 1;
@@ -1153,7 +1194,7 @@ main {
   margin-top: 6px;
   font-size: 10px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: color-mix(in oklch, var(--accent) 12%, transparent);
   border: 1px solid color-mix(in oklch, var(--accent) 25%, transparent);
   padding: 1px 7px;
@@ -1186,7 +1227,7 @@ main {
   line-height: 1.3;
 }
 .kanban-embedded-subtask:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   background: var(--bg-input);
 }
 .kanban-embedded-seq {
@@ -1203,7 +1244,7 @@ main {
 }
 
 .kanban-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-sm);
 }
 .kanban-card.dragging {
@@ -1214,7 +1255,7 @@ main {
   display: inline-block;
   font-size: 10px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: color-mix(in oklch, var(--accent) 12%, transparent);
   padding: 1px 6px;
   border-radius: 4px;
@@ -1257,17 +1298,50 @@ main {
   color: white;
   flex-shrink: 0;
 }
-.assignee-dot.owner { background: var(--accent); }
+.assignee-dot.owner { background: var(--accent); color: var(--on-accent); }
 .assignee-dot.bot { background: var(--info); }
 .assignee-dot.agent { background: var(--success); }
 .assignee-dot.unknown { background: var(--text-muted); }
 
+/* Bottom badge row: project, priority, due date (createCardEl). */
+.kanban-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.kanban-card-badges .kanban-card-project { margin-bottom: 0; }
+.kanban-card-priority {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  background: color-mix(in oklch, var(--text-muted) 12%, transparent);
+}
+.kanban-card-priority.priority-urgent { color: var(--danger); background: var(--danger-soft); }
+.kanban-card-priority.priority-high { color: var(--accent-foreground); background: color-mix(in oklch, var(--accent) 12%, transparent); }
 .kanban-card-due {
   font-size: 10px;
   color: var(--text-muted);
   margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 4px;
 }
-.kanban-card-due.overdue { color: var(--danger); font-weight: 600; }
+.kanban-card-due.overdue { color: var(--danger); background: var(--danger-soft); font-weight: 600; }
+.kanban-card-due.soon {
+  color: var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #d97706) 12%, transparent);
+  font-weight: 600;
+}
+
+/* Non-blocking hint in the new-card dialog (updateCardCreateHint). */
+.kanban-create-hint {
+  font-size: 12px;
+  color: var(--warning, #d97706);
+  margin: 0 0 10px;
+}
 
 .kanban-card-labels {
   display: flex;
@@ -1296,7 +1370,7 @@ main {
 /* Archived cards: same card look as the board, laid out in a responsive grid */
 .archived-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 12px;
 }
 .archived-card {
@@ -1333,7 +1407,7 @@ main {
   padding: 3px 9px;
   border-radius: 12px;
   border: 1px solid var(--accent);
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-card));
   cursor: pointer;
   user-select: none;
@@ -1405,39 +1479,18 @@ main {
   position: relative;
   overflow: hidden;
 }
-/* === Priority: the WHOLE card carries the colour, not a 3px edge ===
-   On a dense board a 3px stripe is not readable at a glance.
-
-   The tint is layered OVER --bg-card with a two-stop gradient instead of being
-   written as a background colour: --bg-card differs between the light and dark
-   themes, and a hard-coded tint would go muddy in one of them. This way the
-   same rgba sits on whichever card background is current.
-
-   The left edge stays, thicker, because card aging (below) overrides it and
-   needs somewhere visible to land. */
+/* Priority is carried by the edge and its text badge; card aging can override
+   the edge without washing the entire board in competing colors. */
 .kanban-card[data-priority] {
-  --card-tint: transparent;
   --card-edge: var(--border);
   background: var(--bg-card);
   border-left: 3px solid var(--card-edge);
 }
-/* Deliberately NOT four equal steps: only the top two levels should pull the
-   eye, normal is the neutral middle and low recedes. Tinting all four would
-   turn the whole board into colour and tell you nothing. */
-.kanban-card[data-priority="urgent"] { --card-tint: rgba(191, 77, 67, 0.20); --card-edge: var(--danger); }
-.kanban-card[data-priority="high"]   { --card-tint: rgba(217, 119, 87, 0.18); --card-edge: var(--accent); }
-.kanban-card[data-priority="normal"] { --card-tint: transparent;              --card-edge: var(--border); }
-.kanban-card[data-priority="low"]    { --card-tint: rgba(20, 20, 19, 0.035);  --card-edge: var(--border); }
+.kanban-card[data-priority="urgent"] { --card-edge: var(--danger); }
+.kanban-card[data-priority="high"]   { --card-edge: var(--accent); }
 /* Low also steps back in contrast, not just in hue: a background tint alone is
    too weak to read as "background work" on a dense board. */
 .kanban-card[data-priority="low"] .kanban-card-title { color: var(--text-dim); }
-
-/* Dark theme needs both a stronger tint and the opposite direction for `low`:
-   the same alpha that reads on a white card is invisible on a dark one, and a
-   dark wash on a dark card would be indistinguishable from a shadow. */
-[data-theme="dark"] .kanban-card[data-priority="urgent"] { --card-tint: rgba(191, 77, 67, 0.32); }
-[data-theme="dark"] .kanban-card[data-priority="high"]   { --card-tint: rgba(217, 119, 87, 0.28); }
-[data-theme="dark"] .kanban-card[data-priority="low"]    { --card-tint: rgba(250, 249, 245, 0.03); }
 
 /* Card aging: left stripe overrides the priority edge when the card is stale.
    Colour is set as --card-aging-color via inline style by JS. Only the colour
@@ -1508,12 +1561,12 @@ main {
   color: #fff;
   flex-shrink: 0;
 }
-.kanban-swimlane-avatar.owner { background: var(--accent); }
+.kanban-swimlane-avatar.owner { background: var(--accent); color: var(--on-accent); }
 .kanban-swimlane-avatar.bot { background: var(--info); }
 .kanban-swimlane-avatar.agent { background: var(--success); }
 .kanban-swimlane-avatar.unknown { background: var(--text-muted); }
 .kanban-swimlane-avatar.priority-urgent { background: var(--danger); }
-.kanban-swimlane-avatar.priority-high { background: var(--accent); }
+.kanban-swimlane-avatar.priority-high { background: var(--accent); color: var(--on-accent); }
 .kanban-swimlane-avatar.priority-normal { background: var(--text-muted); }
 .kanban-swimlane-avatar.priority-low { background: var(--border); }
 
@@ -1554,7 +1607,7 @@ main {
   min-width: 0;
 }
 .kanban-owner-strip-avatar { width: 34px; height: 34px; font-size: 14px; }
-.kanban-team-avatar.owner { background: var(--accent); }
+.kanban-team-avatar.owner { background: var(--accent); color: var(--on-accent); }
 .kanban-team-avatar.bot { background: var(--info); }
 .kanban-team-avatar.agent { background: var(--success); }
 .kanban-team-avatar.unknown { background: var(--text-muted); }
@@ -1592,7 +1645,7 @@ main {
   justify-content: center;
   transition: all var(--transition);
 }
-.kanban-swimlane-toggle:hover { background: var(--accent-soft); color: var(--accent); }
+.kanban-swimlane-toggle:hover { background: var(--accent-soft); color: var(--accent-foreground); }
 /* The swimlane rows carry the same five status columns as the flat board, so
  * they follow the same rule -- otherwise switching to swimlanes would silently
  * put the column count back to four. */
@@ -1750,7 +1803,7 @@ main {
 .comment-author {
   font-size: 12px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   margin-bottom: 2px;
 }
 .comment-date {
@@ -1775,11 +1828,10 @@ main {
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   resize: vertical;
   transition: all var(--transition);
 }
-.comment-form textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.comment-form textarea:focus { border-color: var(--accent-foreground); box-shadow: 0 0 0 3px var(--accent-soft); }
 
 .comment-author-select {
   padding: 6px 10px;
@@ -1789,7 +1841,6 @@ main {
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 
 .form-row {
@@ -1829,8 +1880,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   align-items: center;
 }
 .view-toggle-btn.active {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--accent-foreground);
+  border-color: var(--accent-foreground);
   background: var(--accent-soft);
 }
 /* Thin vertical rule separating clusters of header buttons. */
@@ -1846,7 +1897,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 /* === Agent Grid === */
 .agents-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 16px;
 }
 
@@ -1903,7 +1954,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .agent-card:hover {
   background: var(--bg-card-hover);
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-md);
   transform: translateY(-2px);
 }
@@ -1926,12 +1977,12 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   overflow: hidden;
   font-size: 22px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   flex-shrink: 0;
 }
-.agent-avatar.gradient-1 { background: var(--accent-soft); color: var(--accent); }
-.agent-avatar.gradient-2 { background: var(--info-soft); color: var(--info); }
-.agent-avatar.gradient-3 { background: var(--success-soft); color: var(--success); }
+.agent-avatar.gradient-1 { background: var(--accent-soft); color: var(--accent-foreground); }
+.agent-avatar.gradient-2 { background: var(--info-soft); color: var(--text-secondary); }
+.agent-avatar.gradient-3 { background: var(--success-soft); color: var(--text-secondary); }
 .agent-avatar img {
   width: 100%;
   height: 100%;
@@ -1985,7 +2036,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   background: var(--bg-input);
   color: var(--text-muted);
 }
-.agent-model-badge.opus { background: rgba(217,119,87,0.12); color: var(--accent); }
+.agent-model-badge.opus { background: rgba(217,119,87,0.12); color: var(--accent-foreground); }
 .agent-model-badge.sonnet { background: var(--info-soft); color: var(--info); }
 .agent-model-badge.haiku { background: var(--success-soft); color: var(--success); }
 /* The agent's custom provider was deleted: it will not start until it gets another model. */
@@ -2027,8 +2078,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
 .tmux-copy-btn:hover {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--accent-foreground);
+  border-color: var(--accent-foreground);
 }
 .tmux-copy-btn:focus-visible {
   outline: 2px solid var(--accent);
@@ -2049,7 +2100,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.3px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: var(--accent-soft);
   padding: 1px 6px;
   border-radius: 4px;
@@ -2145,8 +2196,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-family: inherit;
 }
 .add-card:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent-foreground);
+  color: var(--accent-foreground);
   background: var(--accent-soft);
 }
 .add-icon {
@@ -2195,7 +2246,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   height: 36px;
   border-width: 3px;
   border-color: var(--border);
-  border-top-color: var(--accent);
+  border-top-color: var(--accent-foreground);
 }
 .wizard-gen-status {
   font-size: 16px;
@@ -2226,11 +2277,10 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   line-height: 1.6;
   color: var(--text);
   resize: vertical;
-  outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 .code-textarea:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
@@ -2273,8 +2323,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .tab-btn:hover { color: var(--text); }
 .tab-btn.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
+  color: var(--accent-foreground);
+  border-bottom-color: var(--accent-foreground);
 }
 
 .tab-panel { padding: 0 24px 24px; }
@@ -2352,7 +2402,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 /* The class display rule outranks the browser's [hidden] default. */
 .tg-notice[hidden] { display: none; }
-.tg-notice svg { flex-shrink: 0; margin-top: 1px; color: var(--accent); }
+.tg-notice svg { flex-shrink: 0; margin-top: 1px; color: var(--accent-foreground); }
 .tg-notice code {
   background: var(--bg-code);
   padding: 1px 5px;
@@ -2403,7 +2453,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .tg-pending-code {
   font-family: 'JetBrains Mono', 'SF Mono', monospace;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .tg-pending-sender {
   color: var(--text-muted);
@@ -2463,6 +2513,16 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-family: 'JetBrains Mono', 'SF Mono', monospace;
   font-size: 12px;
   color: var(--text);
+}
+/* INVITELINKLIST1201: an invite link is one long unbroken word; on a phone it pushed the row wider than the screen. */
+.tg-invite-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.tg-invite-link {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  min-width: 0;
 }
 .btn-icon-danger {
   background: transparent;
@@ -2576,8 +2636,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .skill-tab-btn:hover { color: var(--text); }
 .skill-tab-btn.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
+  color: var(--accent-foreground);
+  border-bottom-color: var(--accent-foreground);
 }
 .skill-tab-panel[hidden] { display: none; }
 
@@ -2596,8 +2656,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   color: var(--text-muted);
 }
 .file-upload-area:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent-foreground);
+  color: var(--accent-foreground);
   background: var(--accent-soft);
 }
 .file-upload-area p { font-size: 14px; }
@@ -2614,31 +2674,27 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .modal-overlay {
   position: fixed;
   inset: 0;
-  z-index: 200;
-  display: flex;
+  z-index: 1000;
+  display: none;
   align-items: center;
   justify-content: center;
   background: rgba(20, 20, 19, 0.5);
-  backdrop-filter: blur(4px);
-  opacity: 0;
-  visibility: hidden;
-  transition: all 0.25s ease;
+  padding: 16px;
 }
-.modal-overlay.active { opacity: 1; visibility: visible; }
+.modal-overlay.active:not([hidden]) { display: flex; }
+.modal-overlay[hidden] { display: none; }
 
 .modal {
-  width: 90%;
+  width: 100%;
   max-width: 480px;
   max-height: 90vh;
+  max-height: calc(100dvh - 32px);
   overflow-y: auto;
   background: var(--bg-modal);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
-  transform: translateY(20px) scale(0.97);
-  transition: transform 0.25s ease;
 }
-.modal-overlay.active .modal { transform: translateY(0) scale(1); }
 
 .modal-wide { max-width: 640px; }
 
@@ -2696,11 +2752,11 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   background: var(--bg-input);
 }
 .avatar-grid-item:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   transform: scale(1.05);
 }
 .avatar-grid-item.selected {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .avatar-grid-item img {
@@ -2722,7 +2778,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   border-radius: 50%;
   border: 2px solid var(--bg-modal);
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2764,7 +2820,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .avatar-upload-zone:hover,
 .avatar-upload-zone.drag-over {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   background: rgba(217,119,87,0.05);
 }
 .avatar-upload-content {
@@ -2835,9 +2891,20 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
-.input:focus { border-color: var(--accent); }
+.input:focus { border-color: var(--accent-foreground); }
+
+/* CODEXMODELPICK1214: the Codex model and effort drop-downs' notes. Their inline display:block beats the UA [hidden]
+   rule and any class rule, so hidden is spelled out with !important; the "type a value instead" switch is a text button. */
+.codex-pick-note[hidden], .codex-pick-manual[hidden] { display: none !important; }
+.codex-pick-manual { display: block; background: none; border: 0; padding: 0; margin-top: 4px; font: inherit; font-size: 12px; color: var(--accent-foreground); text-decoration: underline; cursor: pointer; }
+.codex-pick-manual:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+/* CODEXOPEN1214: the Open / Closed access choice of a Codex agent: two radios on one row, under a legend like a label. */
+.codex-sandbox-pick { border: 0; padding: 0; margin: 0 0 10px; min-width: 0; }
+.codex-sandbox-pick legend { font-size: 13px; font-weight: 600; margin-bottom: 6px; padding: 0; }
+.form-group .codex-sandbox-option { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; font-size: 14px; margin: 0 18px 0 0; cursor: pointer; }
+.codex-sandbox-option input[disabled] + span { color: var(--text-muted); }
+.codex-sandbox-pick .agent-save-section { display: block; margin-top: 8px; }
 
 .form-group input,
 .form-group textarea,
@@ -2851,7 +2918,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-family: inherit;
   color: var(--text);
   transition: all var(--transition);
-  outline: none;
 }
 /* Checkbox/radio inputs must not inherit the width:100% + padding meant for
    text fields -- inside a flex label that stretches the box to full width and
@@ -2867,7 +2933,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .form-group input:focus,
 .form-group textarea:focus,
 .form-group select:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .form-group textarea { resize: vertical; }
@@ -2918,7 +2984,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   cursor: pointer;
   transition: all var(--transition);
 }
-.btn-secondary:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.btn-secondary:hover:not(:disabled) { border-color: var(--accent-foreground); color: var(--accent-foreground); }
 .btn-secondary:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -2937,7 +3003,9 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   cursor: pointer;
   transition: all var(--transition);
 }
-.btn-danger:hover { background: var(--danger); color: white; }
+.btn-danger:hover:not(:disabled) { background: var(--danger); color: white; }
+.btn-danger:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn-danger.btn-compact { padding: 6px 12px; font-size: 13px; }
 
 /* === Detail === */
 .detail-top {
@@ -2959,7 +3027,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   flex-shrink: 0;
   font-size: 24px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .detail-avatar img {
   width: 100%;
@@ -2968,6 +3036,17 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 
 .detail-info h3 { font-size: 18px; font-weight: 600; }
+/* AGENTRENAME1125: the display name is edited in place, next to the name. */
+.detail-name-row { display: flex; align-items: center; gap: 6px; }
+.detail-name-row[hidden] { display: none; }
+.detail-rename-btn { background: none; border: none; padding: 4px; border-radius: 4px; color: var(--text-muted); cursor: pointer; line-height: 0; }
+.detail-rename-btn:hover { color: var(--text); background: var(--bg-input); }
+.detail-rename-btn[hidden] { display: none; }
+.detail-rename-form { display: flex; flex-direction: column; gap: 4px; margin-bottom: 4px; }
+.detail-rename-form[hidden] { display: none; }
+.detail-rename-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.detail-rename-fields .input { flex: 1 1 180px; min-width: 0; }
+.detail-rename-hint { color: var(--text-muted); font-size: 12px; }
 .detail-info p { font-size: 13px; color: var(--text-secondary); margin-top: 4px; }
 
 .detail-section { margin-bottom: 24px; }
@@ -3037,6 +3116,11 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   white-space: nowrap;
 }
 .toast.visible { transform: translateX(-50%) translateY(0); }
+/* The kind showToast() was given: an error red, a success green, a warning amber, the same in both themes. White
+   text keeps at least 4.5:1 on each (--danger 4.8:1; --success itself is only 3.7:1, so a darker shade of it). */
+.toast.toast-error { background: var(--danger); color: #fff; }
+.toast.toast-success { background: #5f7148; color: #fff; }
+.toast.toast-warn { background: #b45309; color: #fff; }
 
 /* === Tasks === */
 .tasks-empty {
@@ -3066,7 +3150,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   transition: all var(--transition);
 }
 .task-row:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-sm);
 }
 
@@ -3087,7 +3171,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .badge-paused {
   background: rgba(217, 119, 87, 0.12);
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .badge-not-firing {
   background: var(--danger-soft);
@@ -3161,7 +3245,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   transition: all var(--transition);
   color: var(--text-secondary);
 }
-.btn-icon:hover { background: var(--accent-soft); color: var(--accent); }
+.btn-icon:hover { background: var(--accent-soft); color: var(--accent-foreground); }
 .btn-icon-danger:hover { background: rgba(191, 77, 67, 0.1); color: var(--danger); }
 
 /* === Task detail === */
@@ -3251,7 +3335,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .check-label input[type="checkbox"] {
   width: 16px;
   height: 16px;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   cursor: pointer;
 }
 
@@ -3276,7 +3360,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .stat-value {
   font-size: 24px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   line-height: 1.2;
 }
 .stat-label {
@@ -3409,11 +3493,10 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 14px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: all var(--transition);
 }
 .mem-search:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
@@ -3425,7 +3508,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 .mem-search-mode {
   padding: 8px 10px;
@@ -3435,7 +3517,6 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 12px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 
 /* === Memory Tabs === */
@@ -3444,6 +3525,9 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   gap: 0;
   border-bottom: 1px solid var(--border);
   margin-bottom: 16px;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 .mem-tab {
   padding: 10px 16px;
@@ -3459,7 +3543,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   white-space: nowrap;
 }
 .mem-tab:hover { color: var(--text); }
-.mem-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.mem-tab.active { color: var(--accent-foreground); border-bottom-color: var(--accent-foreground); }
 
 .mem-tier-view[hidden], .mem-log-view[hidden], .mem-graph-view[hidden] { display: none; }
 
@@ -3470,7 +3554,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
-  height: 600px;
+  height: clamp(320px, 65dvh, 600px);
 }
 #memGraphCanvas {
   width: 100%;
@@ -3495,7 +3579,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   top: 16px;
   right: 16px;
   width: 300px;
-  max-height: 420px;
+  max-width: calc(100% - 32px);
+  max-height: min(420px, calc(100% - 32px));
   overflow-y: auto;
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -3547,7 +3632,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .graph-panel-agent {
   font-size: 11px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
 }
 .graph-panel-date {
@@ -3604,14 +3689,14 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 
 /* === Tier Badges === */
 .badge-hot { background: rgba(220, 60, 60, 0.12); color: #dc3c3c; }
-.badge-warm { background: rgba(217, 119, 87, 0.12); color: var(--accent); }
+.badge-warm { background: rgba(217, 119, 87, 0.12); color: var(--accent-foreground); }
 .badge-cold { background: var(--info-soft); color: var(--info); }
 .badge-shared { background: rgba(200, 180, 100, 0.18); color: #9a8a30; }
 
 .mem-agent-badge {
   font-size: 10px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: var(--accent-soft);
   padding: 1px 7px;
   border-radius: 4px;
@@ -3642,6 +3727,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 
 .mem-item {
+  min-width: 0;
   padding: 14px 18px;
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -3650,7 +3736,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   cursor: pointer;
 }
 .mem-item:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-sm);
 }
 .mem-item.expanded .mem-content-full { display: block; }
@@ -3749,8 +3835,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .btn-icon:hover {
   background: var(--bg-input);
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent-foreground);
+  color: var(--accent-foreground);
 }
 
 .log-entries {
@@ -3770,7 +3856,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .log-entry-time {
   font-size: 12px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
   white-space: nowrap;
   padding-top: 2px;
@@ -3802,8 +3888,8 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   cursor: pointer;
   transition: all var(--transition);
 }
-.view-btn:hover { color: var(--text); border-color: var(--accent); }
-.view-btn.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.view-btn:hover { color: var(--text); border-color: var(--accent-foreground); }
+.view-btn.active { color: var(--accent-foreground); border-color: var(--accent-foreground); background: var(--accent-soft); }
 
 .schedule-view[hidden] { display: none; }
 
@@ -3904,7 +3990,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   transition: all var(--transition);
 }
 .schedule-row:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-sm);
 }
 
@@ -3949,7 +4035,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 11px;
 }
 .schedule-agent-name {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 500;
 }
 
@@ -4016,11 +4102,11 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   cursor: pointer;
   transition: all var(--transition);
 }
-.expand-option:hover { border-color: var(--accent); color: var(--accent); }
+.expand-option:hover { border-color: var(--accent-foreground); color: var(--accent-foreground); }
 .expand-option.selected {
   background: var(--accent);
-  border-color: var(--accent);
-  color: white;
+  border-color: var(--accent-foreground);
+  color: var(--on-accent);
 }
 .expand-apply-row {
   display: flex;
@@ -4202,10 +4288,10 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   min-width: 200px;
 }
 .week-day:not(.week-day-expanded):hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 .week-day-today {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 .week-day-header {
   padding: 10px 8px;
@@ -4224,7 +4310,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 12px;
 }
 .week-day-today .week-day-header {
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: var(--accent-soft);
 }
 .week-day-count {
@@ -4249,7 +4335,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .week-day-today .week-day-count-num {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .week-day-tasks {
   display: none;
@@ -4306,7 +4392,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .week-task-card:hover {
   background: var(--accent-soft);
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   z-index: 10;
   box-shadow: var(--shadow-md);
   transform: scale(1.02);
@@ -4323,7 +4409,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 .week-task-time {
   font-size: 10px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-family: 'JetBrains Mono', monospace;
 }
 .week-task-name {
@@ -4370,11 +4456,10 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 14px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 .recall-search:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .recall-date-wrap {
@@ -4397,13 +4482,12 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   width: 170px;
   transition: border-color var(--transition), box-shadow var(--transition);
   color-scheme: dark;
 }
 .recall-date:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .recall-expr {
@@ -4416,11 +4500,10 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 .recall-expr:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .recall-expr::placeholder,
@@ -4435,12 +4518,11 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  outline: none;
   transition: border-color var(--transition);
   min-width: 130px;
 }
 .recall-agent-filter:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 .recall-summary {
   margin-bottom: 16px;
@@ -4508,7 +4590,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
   border-radius: 12px;
   white-space: nowrap;
 }
-.recall-badge-agent { background: var(--accent); }
+.recall-badge-agent { background: var(--accent); color: var(--on-accent); }
 .recall-badge-cat { background: var(--text-muted); }
 .recall-badge-cat[data-cat="hot"]    { background: #ef4444; }
 .recall-badge-cat[data-cat="warm"]   { background: #f59e0b; }
@@ -4578,7 +4660,7 @@ main.kanban-active { padding-left: 16px; padding-right: 16px; }
 }
 .connector-scope-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 12px;
   margin-bottom: 8px;
 }
@@ -4684,7 +4766,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   font-size: 14px;
   padding: 2px 6px;
 }
-.github-repo-update { color: var(--accent); }
+.github-repo-update { color: var(--accent-foreground); }
 .github-repo-update:hover { opacity: 0.7; }
 .github-repo-delete { color: var(--danger); }
 .github-repo-delete:hover { opacity: 0.7; }
@@ -4696,7 +4778,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
-.github-repo-status.loading { background: var(--bg-card); color: var(--accent); border: 1px solid var(--accent); }
+.github-repo-status.loading { background: var(--bg-card); color: var(--accent-foreground); border: 1px solid var(--accent); }
 .github-repo-status.error { background: var(--bg-card); color: var(--danger); border: 1px solid var(--danger); }
 .github-repo-status.success { background: var(--bg-card); color: var(--success); border: 1px solid var(--success); }
 .github-repo-status[hidden] { display: none; }
@@ -4770,13 +4852,12 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius);
   color: var(--text);
   font-size: 14px;
-  outline: none;
   transition: border-color var(--transition);
 }
-.vault-search:focus { border-color: var(--accent); }
+.vault-search:focus { border-color: var(--accent-foreground); }
 .vault-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
   gap: 12px;
 }
 .vault-card {
@@ -4790,7 +4871,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   gap: 8px;
 }
 .vault-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-sm);
 }
 .vault-card-header {
@@ -4808,7 +4889,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .vault-card-title {
   flex: 1;
@@ -4865,7 +4946,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   padding: 1px 6px;
   border-radius: 8px;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   vertical-align: middle;
   margin-left: 6px;
 }
@@ -4893,10 +4974,9 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius-sm);
   font-family: inherit;
   color: var(--text);
-  outline: none;
 }
 .vault-card-edit-form .input:focus,
-.connector-external-add .input:focus { border-color: var(--accent); }
+.connector-external-add .input:focus { border-color: var(--accent-foreground); }
 
 /* === SSH Vault Section === */
 .ssh-section {
@@ -5009,7 +5089,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 /* SSH card grid */
 .ssh-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 12px;
 }
 .ssh-card {
@@ -5022,7 +5102,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   gap: 12px;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
-.ssh-card:hover { border-color: var(--accent); box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+.ssh-card:hover { border-color: var(--accent-foreground); box-shadow: 0 2px 8px rgba(0,0,0,.08); }
 .ssh-card-head {
   display: flex;
   align-items: flex-start;
@@ -5033,7 +5113,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   height: 36px;
   border-radius: 8px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-foreground);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5117,6 +5197,34 @@ a.oss-inv-name:hover { text-decoration: underline; }
   .ssh-section-header { flex-direction: column; }
 }
 
+/* Web logins (VAULTLOGIN1112) */
+/* A grid item is as wide as its widest no-wrap line by default; a long origin or username must not push the card past the screen. */
+.web-login-card { min-width: 0; }
+.web-login-card .ssh-card-head { align-items: center; }
+.web-login-card .ssh-card-name { overflow-wrap: anywhere; }
+.web-login-card .ssh-card-row span { min-width: 0; overflow-wrap: anywhere; }
+.web-login-card .ssh-card-meta, .web-login-card .ssh-card-meta span { font-family: inherit; }
+.web-login-last { color: var(--text-muted); font-size: 12px; }
+.web-login-actions { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+.web-login-locked { flex-shrink: 0; }
+.web-login-locked-reason { font-size: 12px; line-height: 1.45; color: var(--text); }
+.web-login-advanced { margin: 0 0 16px; }
+.web-login-advanced > summary { cursor: pointer; font-size: 13px; color: var(--text-muted); margin-bottom: 12px; }
+.web-login-agents-group { margin-bottom: 16px; }
+.web-login-agents { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 4px 0; }
+.web-login-agent { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.web-login-hint { font-size: 12px; color: var(--text-muted); margin: 4px 0 0; }
+.web-login-note {
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  font-size: 13px;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+.web-login-note[hidden] { display: none; }
+
 /* SSH keygen + info modal styles */
 .ssh-pubkey-label {
   display: flex;
@@ -5188,7 +5296,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   cursor: pointer;
   transition: all var(--transition);
 }
-.ssh-code-copy:hover { color: var(--accent); border-color: var(--accent); }
+.ssh-code-copy:hover { color: var(--accent-foreground); border-color: var(--accent-foreground); }
 .ssh-code-copy.copied { color: var(--success); border-color: var(--success); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .spin { animation: spin 0.8s linear infinite; }
@@ -5227,7 +5335,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   transition: all var(--transition);
   flex-shrink: 0;
 }
-.ssh-info-btn:hover { color: var(--accent); border-color: var(--accent); }
+.ssh-info-btn:hover { color: var(--accent-foreground); border-color: var(--accent-foreground); }
 
 .vault-bind-status {
   font-size: 13px;
@@ -5285,23 +5393,15 @@ a.oss-inv-name:hover { text-decoration: underline; }
   gap: 8px;
 }
 
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.6);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-}
-.modal-overlay[hidden] { display: none; }
 .modal-content {
-  background: var(--bg);
+  background: var(--bg-modal);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  width: 90%;
+  width: 100%;
   max-width: 480px;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  box-shadow: var(--shadow-lg);
 }
 .modal-header {
   display: flex;
@@ -5346,7 +5446,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 .env-var-input { width: 100%; }
 .connector-builtin-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr));
   gap: 8px;
   margin-bottom: 8px;
 }
@@ -5366,7 +5466,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .connector-builtin-action {
   font-size: 11px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   cursor: pointer;
   text-decoration: none;
 }
@@ -5385,7 +5485,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   padding: 4px 8px;
   font: inherit;
   font-size: 11px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   cursor: pointer;
   border-radius: 4px;
 }
@@ -5429,7 +5529,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   transition: all var(--transition);
 }
 .connector-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-sm);
 }
 
@@ -5476,7 +5576,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .connector-type-badge.remote { background: var(--info-soft); color: var(--info); }
 .connector-type-badge.local { background: var(--success-soft); color: var(--success); }
-.connector-type-badge.plugin { background: var(--accent-soft); color: var(--accent); }
+.connector-type-badge.plugin { background: var(--accent-soft); color: var(--accent-foreground); }
 
 .connector-source-badge {
   display: inline-block;
@@ -5558,7 +5658,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius-sm);
 }
 .connector-agent-item input[type="checkbox"] {
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
   width: 16px;
   height: 16px;
 }
@@ -5601,8 +5701,8 @@ a.oss-inv-name:hover { text-decoration: underline; }
   color: var(--text);
 }
 .connector-tab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
+  color: var(--accent-foreground);
+  border-bottom-color: var(--accent-foreground);
 }
 
 /* === Catalog Filters === */
@@ -5624,19 +5724,19 @@ a.oss-inv-name:hover { text-decoration: underline; }
   transition: all var(--transition);
 }
 .catalog-filter-btn:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   color: var(--text);
 }
 .catalog-filter-btn.active {
   background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  border-color: var(--accent-foreground);
+  color: var(--on-accent);
 }
 
 /* === Catalog Grid === */
 .catalog-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
   gap: 16px;
 }
 .catalog-card {
@@ -5650,7 +5750,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   gap: 12px;
 }
 .catalog-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-md);
   transform: translateY(-2px);
 }
@@ -5685,7 +5785,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .catalog-card-link {
   font-size: 13px;
-  color: var(--accent);
+  color: var(--accent-foreground);
   text-decoration: none;
   opacity: 0.7;
   transition: opacity 0.15s;
@@ -5792,7 +5892,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .catalog-env-group input:focus {
   border-color: var(--border-focus);
-  outline: none;
 }
 
 /* === Status Page === */
@@ -5812,7 +5911,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .status-overall.degraded {
   background: rgba(217, 119, 87, 0.12);
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .status-overall.unknown {
   background: var(--bg-input);
@@ -5833,7 +5932,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 
 .status-service-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr));
   gap: 8px;
 }
 .status-service {
@@ -5890,7 +5989,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .status-incident.resolved { border-left-color: var(--success); }
 .status-incident.monitoring { border-left-color: var(--info); }
-.status-incident.identified { border-left-color: var(--accent); }
+.status-incident.identified { border-left-color: var(--accent-foreground); }
 .status-incident.investigating { border-left-color: var(--danger); }
 
 .status-incident-header {
@@ -5913,7 +6012,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .status-incident-badge.resolved { background: var(--success-soft); color: var(--success); }
 .status-incident-badge.monitoring { background: var(--info-soft); color: var(--info); }
-.status-incident-badge.identified { background: rgba(217,119,87,0.12); color: var(--accent); }
+.status-incident-badge.identified { background: rgba(217,119,87,0.12); color: var(--accent-foreground); }
 .status-incident-badge.investigating { background: rgba(191,77,67,0.12); color: var(--danger); }
 
 .status-incident-desc {
@@ -6053,12 +6152,11 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius-sm);
   color: var(--text);
   font-size: 13px;
-  outline: none;
   transition: border-color var(--transition);
 }
 
 .skills-search:focus {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 
 .skills-filter-btns {
@@ -6079,14 +6177,14 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 
 .skills-filter-btn:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   color: var(--text);
 }
 
 .skills-filter-btn.active {
   background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  border-color: var(--accent-foreground);
+  color: var(--on-accent);
 }
 
 .skill-health-dot {
@@ -6112,7 +6210,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 
 .skill-health-label.skill-health-ok   { background: var(--success-soft, rgba(34,197,94,.15)); color: var(--success); }
-.skill-health-label.skill-health-warn { background: rgba(245,158,11,.15); color: var(--accent); }
+.skill-health-label.skill-health-warn { background: rgba(245,158,11,.15); color: var(--accent-foreground); }
 .skill-health-label.skill-health-err  { background: var(--danger-soft, rgba(239,68,68,.15)); color: var(--danger); }
 
 .skill-keyword-tag {
@@ -6160,7 +6258,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   line-height: 1.6;
   color: var(--text-secondary);
   resize: vertical;
-  outline: none;
   margin-top: 8px;
   box-sizing: border-box;
 }
@@ -6197,8 +6294,8 @@ a.oss-inv-name:hover { text-decoration: underline; }
 .skill-detail-rendered pre { background: var(--bg-input); border-radius: var(--radius-sm); padding: 10px 14px; overflow-x: auto; margin: 8px 0; }
 .skill-detail-rendered code { font-family: 'SF Mono','Fira Code',monospace; font-size: 12px; }
 .skill-detail-rendered pre code { color: var(--text-secondary); }
-.skill-detail-rendered :not(pre) > code { background: var(--bg-input); padding: 1px 5px; border-radius: 3px; color: var(--accent); }
-.skill-detail-rendered a { color: var(--accent); text-decoration: underline; }
+.skill-detail-rendered :not(pre) > code { background: var(--bg-input); padding: 1px 5px; border-radius: 3px; color: var(--accent-foreground); }
+.skill-detail-rendered a { color: var(--accent-foreground); text-decoration: underline; }
 .skill-detail-rendered hr { border: none; border-top: 1px solid var(--border); margin: 12px 0; }
 .skill-detail-rendered strong { font-weight: 700; }
 .skill-detail-rendered em { font-style: italic; }
@@ -6292,7 +6389,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 
 .skills-cat-btn.active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-weight: 600;
 }
 
@@ -6307,7 +6404,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 
 .skills-cat-btn.active .skills-cat-count {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 
 .skills-main-area {
@@ -6317,7 +6414,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 
 .skills-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
   gap: 16px;
 }
 
@@ -6334,7 +6431,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 
 .skills-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   box-shadow: var(--shadow-md);
   transform: translateY(-2px);
 }
@@ -6482,13 +6579,13 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 
 .skill-agent-checkbox:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
 }
 
 .skill-agent-checkbox input[type="checkbox"] {
   width: 16px;
   height: 16px;
-  accent-color: var(--accent);
+  accent-color: var(--accent-foreground);
 }
 
 .skill-agent-checkbox label {
@@ -6637,7 +6734,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border-radius: var(--radius);
   transition: border-color var(--transition);
 }
-.autonomy-row:hover { border-color: var(--accent); }
+.autonomy-row:hover { border-color: var(--accent-foreground); }
 .autonomy-row.locked {
   opacity: 0.55;
   pointer-events: none;
@@ -6660,7 +6757,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .autonomy-row-lock svg { flex-shrink: 0; }
 .autonomy-row-cap {
-  color: var(--accent);
+  color: var(--accent-foreground);
   font-size: 12px;
   font-weight: 500;
   display: flex;
@@ -6706,6 +6803,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .autonomy-level-btn.active[data-level="2"] {
   background: var(--accent);
+  color: var(--on-accent);
 }
 .autonomy-level-btn.active[data-level="3"] {
   background: var(--success);
@@ -6821,7 +6919,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   margin-bottom: 8px;
   transition: border-color var(--transition);
 }
-.settings-row:hover { border-color: var(--accent); }
+.settings-row:hover { border-color: var(--accent-foreground); }
 .settings-row-info { flex: 1; min-width: 240px; }
 .settings-row-key {
   font-size: 13px;
@@ -6932,7 +7030,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .claude-plan-delete:hover { opacity: 0.7; }
 .claude-plan-usage { margin-top: 10px; }
-.claude-plan-usage .quota-bar { grid-template-columns: 56px minmax(60px, 1fr) auto; }
+.claude-plan-usage .quota-bar { grid-template-columns: 56px minmax(min(100%, 60px), 1fr) auto; }
 .claude-plan-usage-foot {
   display: flex;
   align-items: center;
@@ -6945,8 +7043,27 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .claude-plan-usage-error { color: var(--danger); }
 .claude-plan-status-ok { color: var(--success); border-color: var(--success); }
-.claude-plan-status-warn { color: var(--accent); border-color: var(--accent); }
+.claude-plan-status-warn { color: var(--accent-foreground); border-color: var(--accent-foreground); }
 .claude-plan-status-exhausted { color: var(--danger); border-color: var(--danger); }
+.claude-plan-model-limits { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.claude-plan-model-limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: 12px;
+  color: var(--danger);
+  border-left: 2px solid var(--danger);
+  padding-left: 8px;
+}
+.claude-plan-model-limit-seen { color: var(--text-muted); }
+.claude-plan-model-limits-unassigned {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.claude-plan-model-limits-title { font-size: 12px; color: var(--text-secondary); }
 .claude-plans-add-form {
   margin-top: 16px;
   padding-top: 16px;
@@ -7152,7 +7269,6 @@ a.oss-inv-name:hover { text-decoration: underline; }
   border: 1px solid var(--border);
   background: var(--bg-input);
   color: var(--text);
-  outline: none;
   width: 200px;
   transition: border-color var(--transition);
 }
@@ -7200,11 +7316,11 @@ a.oss-inv-name:hover { text-decoration: underline; }
   transition: border-color var(--transition), background var(--transition);
 }
 .auth-mode-card:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   background: var(--bg-card-hover);
 }
 .auth-mode-card.selected {
-  border-color: var(--accent);
+  border-color: var(--accent-foreground);
   background: var(--accent-soft);
 }
 .auth-mode-card input[type="radio"] {
@@ -7224,7 +7340,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .auth-mode-card.selected .auth-mode-card-icon {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .auth-mode-card-body { flex: 1; min-width: 0; }
 .auth-mode-card-title {
@@ -7270,7 +7386,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 .activity-card.act-clickable { cursor: pointer; transition: background 0.15s, box-shadow 0.15s; }
 .activity-card.act-clickable:hover { background: var(--bg-card-hover, var(--bg-card)); box-shadow: 0 0 0 2px var(--accent); }
 .act-term-icon { color: var(--text-muted); flex-shrink: 0; opacity: 0.6; }
-.activity-card.act-clickable:hover .act-term-icon { opacity: 1; color: var(--accent); }
+.activity-card.act-clickable:hover .act-term-icon { opacity: 1; color: var(--accent-foreground); }
 .activity-card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .activity-name { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
 .act-main-badge {
@@ -7303,21 +7419,12 @@ a.oss-inv-name:hover { text-decoration: underline; }
   50%      { background: rgba(34,197,94,0.32); box-shadow: 0 0 8px 1px rgba(34,197,94,0.40); }
 }
 
-/* Thinking orb: a tiny animated sphere inside the "working" activity badge, so a
-   live agent reads as *thinking* at a glance (inspired by the "thinking orb"
-   pattern in AI chat UIs). Pure CSS, no JS lifecycle: the badge markup is
-   re-rendered every few seconds via innerHTML, and a CSS-only orb survives that
-   for free. Colors stay in the same green family as .act-working. */
+/* The text badge names the working state; the dot is a quiet visual cue. */
 .activity-badge.act-working { display: inline-flex; align-items: center; gap: 6px; }
 .act-orb {
-  position: relative; width: 8px; height: 8px; border-radius: 50%;
+  width: 8px; height: 8px; border-radius: 50%;
   flex-shrink: 0;
   background: var(--success);
-  animation: dot-pulse 2s ease-in-out infinite;
-}
-@keyframes dot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-@media (prefers-reduced-motion: reduce) {
-  .act-orb { animation: none; }
 }
 .activity-tail {
   margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
@@ -7345,8 +7452,9 @@ a.oss-inv-name:hover { text-decoration: underline; }
   flex: 1;
   min-height: 0;
   height: calc(100vh - 160px);
+  height: max(360px, calc(100dvh - 160px));
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius);
   overflow: hidden;
   margin-top: 16px;
 }
@@ -7365,6 +7473,12 @@ a.oss-inv-name:hover { text-decoration: underline; }
   color: var(--text-muted);
 }
 .chat-agent-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -7379,6 +7493,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 .chat-avatar { border-radius: 50%; display: block; object-fit: cover; }
 .chat-avatar-mono { border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; color: #fff; flex-shrink: 0; }
 .chat-agent-info { flex: 1; min-width: 0; }
+.chat-agent-info > span { display: block; }
 .chat-agent-name { font-size: 13px; font-weight: 600; }
 .chat-agent-preview { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 .chat-agent-time { font-size: 10px; color: var(--text-muted); flex-shrink: 0; }
@@ -7387,6 +7502,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   background: var(--bg-main);
 }
 .chat-thread-empty {
@@ -7408,9 +7524,11 @@ a.oss-inv-name:hover { text-decoration: underline; }
   background: var(--bg-card);
   flex-shrink: 0;
 }
-.chat-thread-title { font-size: 15px; font-weight: 700; }
+.chat-thread-title { font-size: 15px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.chat-back-btn { display: none; }
 .chat-bubbles {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 16px;
   display: flex;
@@ -7424,10 +7542,11 @@ a.oss-inv-name:hover { text-decoration: underline; }
 }
 .chat-bubble-row.outgoing { flex-direction: row-reverse; }
 .chat-bubble-avatar { flex-shrink: 0; }
-.chat-bubble { max-width: 72%; display: flex; flex-direction: column; gap: 4px; }
+.chat-bubble { max-width: min(80%, 75ch); min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .bubble-out {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
   border-radius: 16px 4px 16px 16px;
   padding: 10px 14px;
   align-self: flex-end;
@@ -7455,16 +7574,13 @@ a.oss-inv-name:hover { text-decoration: underline; }
   padding: 1px 5px;
   font-family: monospace;
 }
-.bubble-out .bubble-id-chip { background: rgba(255,255,255,0.25); color: #fff; }
+.bubble-out .bubble-id-chip { background: var(--bg-card); color: var(--text-secondary); }
 .bubble-in .bubble-id-chip { background: var(--bg-hover); color: var(--text-muted); }
-/* Status/reply badges keep their theme colours on the neutral incoming bubble, but on the
-   accent-filled outgoing bubble those colours vanish (measured: green "reply" badge 1.14:1,
-   accent "failed" badge 1.0:1). A dark tint, not the id chip's white one: white on a
-   white-tinted accent is only 2.3:1, on a 20% black tint it is 4.6:1 (AA). */
-.bubble-out .badge { background: rgba(0,0,0,0.2); color: #fff; }
+/* Status labels stay readable on the outgoing bubble's terracotta wash. */
+.bubble-out .badge { background: var(--bg-card); color: var(--text-secondary); }
 .bubble-text { font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
-.bubble-out .bubble-text { color: #fff; }
-.bubble-time { font-size: 10px; opacity: 0.55; text-align: right; margin-top: 2px; }
+.bubble-out .bubble-text { color: var(--text); }
+.bubble-time { font-size: 11px; color: var(--text-muted); text-align: right; margin-top: 2px; }
 .chat-compose {
   padding: 10px 14px;
   border-top: 1px solid var(--border);
@@ -7474,6 +7590,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
 .chat-compose-row { display: flex; gap: 8px; align-items: flex-end; }
 .chat-compose-input {
   flex: 1;
+  min-width: 0;
   resize: none;
   padding: 8px 12px;
   border-radius: 8px;
@@ -7488,7 +7605,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   width: 100%;
   box-sizing: border-box;
 }
-.chat-compose-input:focus { outline: none; border-color: var(--accent); }
+.chat-compose-input:focus { border-color: var(--accent-foreground); }
 .chat-send-btn {
   height: 38px !important;
   width: auto !important;
@@ -7528,6 +7645,10 @@ a.oss-inv-name:hover { text-decoration: underline; }
   margin: 8px 0 0;
 }
 .agent-reauth-reason { font-size: 11px; color: #ef4444; font-weight: 600; flex: 1; }
+/* CODEXCONFHATAR1212: the engine boundary banner wraps inside its card instead of running over the next one. */
+.agent-boundary-banner { flex-wrap: wrap; }
+.agent-boundary-banner .agent-reauth-reason { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+.agent-boundary-banner .agent-boundary-confirm-btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .agent-sharedenv-banner {
   background: color-mix(in srgb, var(--warning, #d4a52c) 12%, transparent);
   border: 1px solid var(--warning, #d4a52c);
@@ -7536,8 +7657,8 @@ a.oss-inv-name:hover { text-decoration: underline; }
   margin: 8px 0 0;
 }
 .agent-sharedenv-text { font-size: 11px; color: var(--warning, #d4a52c); font-weight: 600; overflow-wrap: anywhere; }
-.btn-danger {
-  background: #ef4444;
+.agent-reauth-banner .btn-danger {
+  background: var(--danger);
   color: #fff;
   border: none;
   border-radius: 6px;
@@ -7547,8 +7668,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   cursor: pointer;
   flex-shrink: 0;
 }
-.btn-danger:hover { background: #dc2626; }
-.btn-danger:disabled { opacity: 0.6; cursor: not-allowed; }
+.agent-reauth-banner .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
 .agent-card-actions {
   display: flex;
   gap: 6px;
@@ -7570,6 +7690,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
      flex:1 container a stable size, so fit() settles and xterm scrolls
      internally instead of resizing the modal. */
   height: 90vh;
+  height: 90dvh;
 }
 .terminal-modal .modal-header { flex-shrink: 0; }
 /* min-height:0 lets the flex child actually shrink to the container; overflow
@@ -7691,7 +7812,7 @@ a.oss-inv-name:hover { text-decoration: underline; }
   font-size: 12px;
   cursor: pointer;
 }
-.conv-load-older:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); }
+.conv-load-older:hover:not(:disabled) { color: var(--accent-foreground); border-color: var(--accent-foreground); }
 .conv-load-older:disabled { opacity: .5; cursor: default; }
 .conv-row { display: flex; }
 .conv-row.conv-in { justify-content: flex-start; }
@@ -7761,9 +7882,9 @@ a.oss-inv-name:hover { text-decoration: underline; }
 .gromzo-agent-name { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .gromzo-agent-state { font-size: 12px; color: var(--text-muted); }
 .gromzo-agent-state.is-on { color: var(--success); }
-.gromzo-agent-state.is-pending { color: var(--accent); }
+.gromzo-agent-state.is-pending { color: var(--accent-foreground); }
 .gromzo-agent-state.is-error { color: var(--danger); }
-.gromzo-agent-state.is-warn { color: var(--accent); }
+.gromzo-agent-state.is-warn { color: var(--accent-foreground); }
 .gromzo-agent-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0; }
 .gromzo-agent-row .btn-compact { min-height: 36px; }
 /* GROMZONAMETAKEN1106: the agent's name on Gromzo, shown on a row after a name refusal. */
@@ -7832,7 +7953,7 @@ body {
  * it clears the home indicator without shrinking that container, so the menu
  * stays pinned. Below the breakpoint the sidebar is a fixed off-canvas drawer
  * (independent of body height), so <body> padding is correct there. */
-@media (min-width: 769px) {
+@media (min-width: 1101px) {
   main { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
   /* Widen the sidebar track by the left inset so the menu keeps its full content
    * width in landscape. Without this the inset (added to .sidebar padding-left
@@ -7841,7 +7962,7 @@ body {
    * the same 192px content box as desktop. */
   body { grid-template-columns: calc(220px + env(safe-area-inset-left)) 1fr; }
 }
-@media (max-width: 768px) {
+@media (max-width: 1100px) {
   body { padding-bottom: env(safe-area-inset-bottom); }
 }
 /* Left inset = the menu side. Extend the sidebar's own (lighter) card background
@@ -7899,7 +8020,7 @@ body {
 
 .fleet-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
   gap: 16px;
   margin-bottom: 24px;
 }
@@ -7958,7 +8079,7 @@ body {
 
 .fleet-dry-run-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
   gap: 8px;
   margin-bottom: 10px;
 }
@@ -8009,7 +8130,7 @@ body {
   margin-bottom: 6px;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 1100px) {
   /* Off-canvas drawer is position:fixed, so it ignores the <body> padding above.
    * When opened in portrait, keep its top brand below the notch and its footer
    * above the home indicator. */
@@ -8042,6 +8163,9 @@ body {
 .updates-version-details .updates-commit-list { padding: 10px 0 2px; }
 /* First-run onboarding wizard */
 .onboarding-overlay { z-index: 10000; }
+/* A dialog opened while the wizard is up (confirmDialog appends its overlay to <body>, after the wizard) goes above
+   the wizard; at the base .modal-overlay level it would open behind it, unseen and unclickable. */
+.onboarding-overlay.active ~ .modal-overlay { z-index: 10001; }
 /* The base .modal ships zero padding (other modals pad via .modal-header /
    .modal-body); the onboarding wizard renders its content directly, so it
    needs its own inner padding -- without it the title and inputs sit flush
@@ -8051,13 +8175,19 @@ body {
 .onboarding-modal .modal-close { position: absolute; top: 12px; right: 12px; }
 .onboarding-modal h2 { margin: 0 0 4px; }
 .onb-sub { color: var(--text-muted); font-size: 13px; margin: 0 0 16px; }
+/* DOCKERUX1118: the install language buttons on the wizard's first screen */
+.onb-lang { display: flex; gap: 6px; margin: -6px 0 14px; }
+.onb-lang[hidden] { display: none; }
+.onb-lang-btn { font-size: 12px; padding: 6px 12px; min-height: 32px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text-muted); cursor: pointer; }
+.onb-lang-btn[aria-pressed="true"] { color: var(--text); border-color: var(--accent-foreground); background: var(--accent-soft); }
+.onb-lang-btn:disabled { opacity: 0.6; cursor: wait; }
 .onboarding-steps { display: flex; gap: 8px; margin-bottom: 10px; }
 .onb-flow-note { font-size: 12px; color: var(--text-muted); background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 0 0 14px; }
 .onboarding-step { flex: 1; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); padding: 6px 8px; border-radius: 8px; background: var(--bg-input); border: 1px solid var(--border); }
-.onboarding-step.active { color: var(--text); border-color: var(--accent); }
+.onboarding-step.active { color: var(--text); border-color: var(--accent-foreground); }
 .onboarding-step.done { opacity: 0.55; }
 .onboarding-step .onb-num { display: inline-flex; width: 18px; height: 18px; align-items: center; justify-content: center; border-radius: 50%; background: var(--border); font-size: 11px; }
-.onboarding-step.active .onb-num { background: var(--accent); color: #fff; }
+.onboarding-step.active .onb-num { background: var(--accent); color: var(--on-accent); }
 .onboarding-body p { font-size: 14px; line-height: 1.6; }
 .onb-input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-input); color: var(--text); font-size: 13px; margin: 4px 0; }
 .onb-hint { font-size: 12px; color: var(--text-muted); margin: 4px 0 12px; }
@@ -8085,7 +8215,7 @@ body {
 .federated-badge {
   font-size: 10px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-foreground);
   background: var(--accent-soft, rgba(217, 119, 87, 0.1));
   padding: 1px 6px;
   border-radius: 8px;
@@ -8144,7 +8274,7 @@ body {
   border: 0;
   border-radius: 8px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 15px;
   font-weight: 600;
   cursor: pointer;
@@ -8160,7 +8290,7 @@ body {
   font-weight: 500;
   justify-content: center;
 }
-.mv-auth-card button.btn-secondary:hover { background: var(--bg-input); border-color: var(--accent); color: var(--accent); }
+.mv-auth-card button.btn-secondary:hover { background: var(--bg-input); border-color: var(--accent-foreground); color: var(--accent-foreground); }
 .mv-auth-err {
   color: var(--danger);
   font-size: 13px;
@@ -8243,7 +8373,7 @@ body {
 }
 .auth-form-msg { font-size: 13px; min-height: 16px; }
 .auth-form-msg.err { color: var(--danger); }
-.auth-form-msg.ok { color: var(--accent); }
+.auth-form-msg.ok { color: var(--accent-foreground); }
 .auth-actions { display: flex; gap: 8px; margin-top: 12px; }
 .auth-sessions { margin-top: 14px; }
 .auth-sessions-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
@@ -8259,6 +8389,34 @@ body {
 .auth-session-row code { color: var(--text); }
 .auth-session-ua { margin-left: auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auth-device-keys { margin-top: 18px; }
+/* DOCKERHTTPS1119: two-step sign-in (Settings, the wizard step, the login code step) */
+.auth-totp-status { font-size: 13px; margin: 0 0 8px; }
+.totp-setup { display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
+.totp-setup .auth-muted { margin: 0; }
+.totp-qr { width: 200px; height: 200px; background: #fff; border-radius: 10px; padding: 8px; box-sizing: border-box; }
+.totp-qr svg { width: 100%; height: 100%; display: block; }
+.totp-secret-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.totp-secret { font-family: var(--mono, monospace); font-size: 14px; letter-spacing: 0.04em; word-break: break-all; color: var(--text); }
+.totp-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.totp-codes-title { font-weight: 600; font-size: 14px; margin: 0; color: var(--text); }
+.totp-codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; margin: 4px 0; padding-left: 22px; font-family: var(--mono, monospace); font-size: 13px; color: var(--text); }
+.totp-saved { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text); cursor: pointer; }
+.totp-code-step .totp-switch,
+.mv-auth-card button.totp-switch {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent-foreground);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: underline;
+  cursor: pointer;
+  align-self: center;
+}
+.mv-auth-card button.totp-switch:hover { background: none; color: var(--accent-hover); }
+.onb-totp-login { max-width: none; }
+/* The display rules above would otherwise beat the hidden attribute the flows set. */
+.mv-auth-card[hidden], .auth-actions[hidden], .totp-actions[hidden], .totp-qr[hidden] { display: none; }
 .auth-device-name { color: var(--text); font-weight: 600; }
 .auth-device-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auth-device-row .auth-device-revoke { margin-left: auto; flex-shrink: 0; }
@@ -8378,6 +8536,30 @@ body {
   color: var(--text-muted);
   border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
 }
+.kanban-card-wait {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kanban-card-wait.kind-owner { color: var(--accent-foreground); }
+.kanban-card-wait.missing { background: transparent; border-style: dashed; opacity: .75; }
+.kanban-card-wait.expired { color: var(--danger); font-weight: 600; }
+.kanban-wait-modal { width: min(92vw, 430px); }
+.kanban-wait-modal .modal-body { display: flex; flex-direction: column; gap: 12px; }
+.kanban-wait-kinds { display: grid; gap: 8px; }
+.kanban-wait-field { display: flex; flex-direction: column; gap: 5px; color: var(--text-muted); }
+.kanban-wait-field input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-card); color: var(--text); }
+.kanban-wait-field small { min-height: 1em; color: var(--text-muted); }
+.kanban-wait-field[hidden] { display: none; }
 
 /* MEMKERESVAK917: the memory search is forgiving -- when nothing matches the
    query as asked it answers with the rescued near-misses, and in the LIST those
@@ -8398,7 +8580,7 @@ body {
 /* === Team notes ("Jegyzetek") === */
 .notes-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 16px; }
 .notes-form .input { min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--text); font-size: 14px; font-family: inherit; }
-.notes-form .input:focus { outline: none; border-color: var(--accent); }
+.notes-form .input:focus { border-color: var(--accent-foreground); }
 .notes-form-content { flex: 1 1 280px; }
 .notes-table-wrap { margin-bottom: 16px; }
 .notes-table td { vertical-align: top; }
@@ -8410,7 +8592,7 @@ body {
 .notes-row-overdue td { background: var(--danger-soft); }
 .notes-row-today td { background: var(--accent-soft); }
 .notes-due-tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; font-size: 0.8em; font-weight: 600; background: var(--danger); color: #fff; }
-.notes-row-today .notes-due-tag { background: var(--accent); }
+.notes-row-today .notes-due-tag { background: var(--accent); color: var(--on-accent); }
 .notes-deleted > summary { cursor: pointer; color: var(--text-muted, #888); margin-bottom: 8px; }
 @media (max-width: 768px) {
   .notes-table thead { display: none; }
@@ -8491,7 +8673,7 @@ body {
 .kanban-owner-strip-group { --tier: var(--border); padding: 6px 8px 8px; border-left: 4px solid var(--tier); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--tier) 14%, transparent); }
 .kanban-owner-strip-group .kanban-owner-strip-items { margin-top: 5px; }
 .kanban-owner-strip-group .kanban-owner-strip-item { border-color: var(--tier); }
-.kanban-owner-strip-group .kanban-owner-strip-item:hover { border-color: var(--accent); }
+.kanban-owner-strip-group .kanban-owner-strip-item:hover { border-color: var(--accent-foreground); }
 .kanban-owner-strip-group-head { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: color-mix(in srgb, var(--tier) 70%, var(--text)); }
 .kanban-owner-strip-group.tier-urgent { --tier: var(--danger); }
 .kanban-owner-strip-group.tier-later  { --tier: var(--warning, #d4a52c); }
@@ -8512,7 +8694,7 @@ body {
   cursor: pointer;
   transition: border-color var(--transition);
 }
-.kanban-owner-strip-item:hover { border-color: var(--accent); }
+.kanban-owner-strip-item:hover { border-color: var(--accent-foreground); }
 .kanban-owner-strip-item .seq { font-family: monospace; font-size: 11px; color: var(--text-muted); }
 .kanban-owner-strip-item .title {
   overflow: hidden;
@@ -8618,4 +8800,161 @@ body {
   border-radius: 10px;
   color: #dc3c3c;
   border: 1px solid rgba(220, 60, 60, 0.45);
+}
+
+/* MIOAGENTB4-1122: Agent catalog page */
+.ac-new-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-foreground); }
+.ac-muted { color: var(--text-muted); font-size: 13px; }
+.ac-error { color: var(--danger); font-size: 13px; }
+.ac-ok { color: var(--success); font-size: 13px; }
+.ac-warn { color: var(--text-secondary); background: var(--danger-soft); border-radius: var(--radius-sm); padding: 8px 10px; font-size: 13px; }
+.ac-msg { min-height: 1em; margin: 8px 0 0; }
+.ac-connected { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; margin-bottom: 16px; background: var(--success-soft); border-radius: var(--radius); font-size: 14px; }
+.ac-panel { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; max-width: 560px; }
+.ac-panel h3 { margin: 0 0 6px; }
+.ac-panel .input { display: block; width: 100%; max-width: 320px; margin: 4px 0 10px; box-sizing: border-box; }
+.ac-connect-actions { display: flex; align-items: stretch; gap: 8px; }
+.ac-connect-actions .btn-primary { flex: 1; width: auto; }
+.ac-connect-actions .btn-secondary { margin-top: 8px; }
+.ac-get-code { display: inline-block; margin: 2px 0 4px; color: var(--accent-foreground); font-weight: 600; }
+.ac-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 16px; }
+.ac-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ac-card-top { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.ac-avatar { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; flex: none; }
+.ac-avatar-initial { display: flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent-foreground); font-weight: 700; font-size: 20px; }
+.ac-card-head { min-width: 0; }
+.ac-title { font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
+.ac-meta { color: var(--text-muted); font-size: 12px; }
+.ac-desc { margin: 0; font-size: 14px; color: var(--text-secondary); overflow-wrap: anywhere; white-space: pre-line; }
+.ac-connectors, .ac-files { margin: 0; padding-left: 18px; font-size: 13px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ac-changelog pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; font-size: 13px; margin: 6px 0 0; }
+.ac-foot { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ac-state { font-size: 13px; color: var(--text-secondary); }
+.ac-update { color: var(--accent-foreground); }
+.ac-locked { color: var(--text-muted); }
+.ac-name { display: block; margin-top: 10px; font-size: 13px; color: var(--text-secondary); }
+.ac-name + .ac-muted { margin: 0 0 6px; }
+.ac-check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 8px 0; }
+.ac-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+.ac-steps { margin: 0 0 8px; padding-left: 22px; font-size: 14px; }
+.ac-step { margin: 4px 0; color: var(--text-muted); }
+.ac-step.ac-done { color: var(--success); }
+.ac-step.ac-done::after { content: " \2713"; }
+.ac-step.ac-failed { color: var(--danger); font-weight: 600; }
+.ac-step.ac-failed::after { content: " \2717"; }
+.ac-panel-slot:empty { display: none; }
+@media (max-width: 640px) {
+  .ac-list { grid-template-columns: 1fr; }
+  .ac-panel { max-width: none; }
+}
+
+/* Shared controls and the compact dashboard layout. */
+.form-label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
+.input-sm, .input-compact { min-width: 0; max-width: 100%; padding: 6px 10px; font: inherit; font-size: 13px; background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.card { min-width: 0; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); }
+.badge-warn { background: var(--accent-soft); color: var(--accent-foreground); }
+.kanban-quick-filters, .archived-toolbar, .tu-header-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+:is(button, a[href], summary, select, label[for], [role="button"], [role="tab"], input[type="checkbox"], input[type="radio"]):not(:disabled) { cursor: pointer; }
+:is(button, input, select, textarea):disabled { cursor: not-allowed; }
+/* Override legacy focus resets and inline timeline status outlines. */
+:focus-visible { outline: 2px solid var(--accent-foreground) !important; outline-offset: 3px; }
+button:active:not(:disabled) { filter: brightness(0.94); }
+.sb-group-header { text-transform: none; letter-spacing: normal; font-size: 12px; }
+.mem-item-footer { flex-wrap: wrap; }
+.mem-toolbar > select { min-width: 0; max-width: 100%; }
+.mem-search-wrap { min-width: min(200px, 100%); }
+#kanbanGanttView { max-width: 100%; max-height: 75dvh; overflow: auto; overscroll-behavior: contain; }
+.gantt-wrap > :first-child { position: sticky; top: 0; z-index: 3; background: var(--bg-card); }
+.gantt-wrap button:focus-visible { outline-offset: -2px; }
+
+@media (min-width: 641px) and (max-width: 1100px) {
+  .chat-sidebar { width: clamp(200px, 28vw, 260px); }
+  .chat-layout { height: calc(100dvh - 190px); min-height: 360px; }
+  .overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 640px) {
+  body main { padding: 16px 14px 40px; }
+  .page-header { margin-bottom: 20px; }
+  .page-header > div, .page-header > div > div { min-width: 0; flex-wrap: wrap; }
+  .overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .overview-stat { min-width: 0; padding: 12px; }
+  .overview-stat-value { font-size: 1.6rem; }
+  .overview-card { padding: 16px; }
+  .overview-card-head { flex-wrap: wrap; gap: 6px; }
+  .chat-layout { height: calc(100dvh - 210px); min-height: 360px; margin-top: 12px; }
+  .chat-sidebar { width: 100%; border-right: 0; }
+  .chat-thread-panel { display: none; }
+  .chat-layout.thread-open .chat-sidebar { display: none; }
+  .chat-layout.thread-open .chat-thread-panel { display: flex; }
+  .chat-back-btn { display: inline-flex; flex-shrink: 0; padding: 6px 8px; }
+  .chat-thread-header { gap: 8px; padding: 10px; flex-wrap: wrap; }
+  .chat-bubbles { padding: 12px; }
+  .chat-bubble { max-width: calc(100% - 36px); }
+  .chat-compose { padding: 10px; }
+  .chat-send-btn { min-width: 60px; padding: 0 10px !important; }
+  .chat-agent-item { min-height: 64px; }
+  .mem-toolbar { gap: 8px; }
+  .mem-search-wrap { flex-basis: 100%; }
+  .mem-tab { padding: 10px 12px; }
+  .mem-item { padding: 12px; }
+  .stat-card { min-width: 120px; padding: 12px; }
+  .graph-controls-hint { display: none; }
+  .settings-row { flex-wrap: wrap; }
+  .settings-row-info { min-width: 0; flex-basis: 100%; }
+  .modal-overlay { padding: 12px; }
+  .modal, .modal-content { max-height: calc(100dvh - 24px); }
+  .modal-header, .modal-body { padding: 16px; }
+  .modal-header { gap: 12px; }
+  .modal-header h2, .modal-header h3 { min-width: 0; overflow-wrap: anywhere; }
+  .modal-close { flex-shrink: 0; }
+  .modal-footer, .modal-actions { flex-wrap: wrap; }
+  .avatar-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .mobile-menu-btn, .modal-close, .btn-icon, .btn-icon-danger, .view-btn { min-width: 44px; min-height: 44px; }
+  .sb-link, .sb-group-header { min-height: 44px; }
+  input:not([type="checkbox"]):not([type="radio"]), select, textarea,
+  .input, .form-group input, .form-group select, .form-group textarea,
+  .mem-search, .mem-agent-filter, .mem-search-mode, .chat-compose-input { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* === Token X-Ray === */
+.tu-xray-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.tu-xray-head h3 { margin: 0; }
+.tu-xray-note { color: var(--text-muted); font-size: 12px; }
+.tu-xray-status { color: var(--text-muted); font-size: 13px; padding: 6px 0; }
+.tu-xray-status.err { color: var(--danger); }
+.tu-xray-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.tu-xray-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.tu-xray-table th,
+.tu-xray-table td {
+  padding: 8px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.tu-xray-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+.tu-xray-table tr.tu-xray-cliff td {
+  color: var(--danger);
+  font-weight: 600;
 }

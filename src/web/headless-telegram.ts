@@ -10,6 +10,7 @@ import { parseEnvContent } from '../env-parse.js'
 import { logger } from '../logger.js'
 import { atomicWriteFileSync } from './atomic-write.js'
 import { getHeadlessAgentState, listHeadlessTelegramAgents } from './headless-runner.js'
+import { humanizeOutboundCopy } from './human-copy-filter.js'
 
 const POLL_MS = 5_000
 const PAIRING_TTL_MS = 60 * 60_000
@@ -132,7 +133,10 @@ export async function pollHeadlessTelegram(
   const send = opts.sendPairingNotice ?? getProvider('telegram').sendMessage
   await Promise.all(pairings.map(async ({ code, chatId }) => {
     try {
-      await send(token, chatId, `Pairing code: ${code}. Approve it in the Marveen dashboard, then resend your message.`)
+      const pairingText = humanizeOutboundCopy(
+        `Pairing code: ${code}. Approve it in the Marveen dashboard, then resend your message.`,
+      ).text
+      await send(token, chatId, pairingText)
     } catch {
       logger.warn({ name }, 'Headless Telegram pairing notice could not be sent')
     }

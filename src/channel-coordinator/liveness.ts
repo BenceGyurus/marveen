@@ -49,7 +49,7 @@ export function getClaudePidForSession(session: string): number | null {
         if (child) return parseInt(child.split('\n')[0], 10)
       } catch { /* none */ }
     }
-    // Walk descendants (e.g. headroom wrap -> python -> claude/codex)
+    // Walk descendants (e.g. headroom wrap -> python -> claude/codex/agy)
     try {
       const psAll = execFileSync('/bin/ps', ['-eo', 'pid=,ppid=,comm='], { timeout: 3000, encoding: 'utf-8' })
       const childrenOf = new Map<number, number[]>()

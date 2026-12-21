@@ -1,7 +1,9 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join, basename } from 'node:path'
-import { compressBuffer, etagMatches, pickEncoding, serveFile, MIME } from '../http-helpers.js'
-import { PROJECT_ROOT, BRAND_NAME } from '../../config.js'
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs'
+import type http from 'node:http'
+import { join, basename, dirname } from 'node:path'
+import { compressBuffer, pickEncoding, serveFile, etagMatches, MIME } from '../http-helpers.js'
+import { serveContainedFile } from '../safe-file.js'
+import { PROJECT_ROOT, BRAND_NAME, STORE_DIR, DASHBOARD_CUSTOM_THEME } from '../../config.js'
 import type { RouteContext } from './types.js'
 
 const PROD_WEB_DIR = join(PROJECT_ROOT, 'web')
@@ -14,6 +16,7 @@ const PROD_DIST_WEB_DIR = join(PROJECT_ROOT, 'dist', 'web-assets')
 export function resolveWebAssetPath(webDir: string, relPath: string): string {
   const srcPath = join(webDir, relPath)
   if (webDir !== PROD_WEB_DIR) return srcPath
+  try { if (lstatSync(srcPath).isSymbolicLink()) return srcPath } catch { return srcPath }
   const builtPath = join(PROD_DIST_WEB_DIR, relPath)
   try {
     const builtStat = statSync(builtPath)
@@ -51,6 +54,97 @@ function assetVersionFromPath(filePath: string): string {
   }
 }
 
+// Optional install-local dashboard theme (GH #2868). The owner drops a CSS file
+// at store/custom-theme.css; the dashboard then links it after style.css and the
+// theme toggle gains a third state (data-theme="custom", see web/app.js).
+//
+// Security shape: the file is read from ONE fixed path (STORE_DIR + a constant
+// name), never from anything in the request, so there is no path parameter to
+// traverse. The route is public (the login screen is themed too), so the file
+// must not be a way to point it at another file:
+//   - it is opened ONCE with O_NOFOLLOW (a symlink at the path fails the open),
+//     non-blocking (a FIFO cannot hang the request);
+//   - the checks run on that descriptor (fstat), not on the path: a regular
+//     file, nlink === 1 (a hard link to a secret is a regular file to lstat,
+//     security review on #3283), 1..MAX bytes;
+//   - the body is read from the same descriptor, and after the read the path must
+//     still name that inode with nlink === 1 (closes a rename swap race), so nothing
+//     can be swapped in between the check and the read.
+// index.html links the theme only when the same checks pass. It is served with
+// the .css MIME type only. Its CONTENT is not sanitised: it is the owner's own
+// file in the install's private store/ (see docs/en/custom-theme.md for what a
+// stylesheet can do without a CSP).
+export const CUSTOM_THEME_FILE = 'custom-theme.css'
+export const CUSTOM_THEME_MAX_BYTES = 256 * 1024
+
+interface CustomTheme { stat: Stats; body: Buffer | null }
+
+// O_NOFOLLOW / O_NONBLOCK are POSIX; on a platform without them the lstat
+// pre-check below still refuses a symlink, and fstat still refuses the rest.
+const THEME_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+
+// CUSTOMTHEMERACE1204: off unless the install turns it on (DASHBOARD_CUSTOM_THEME=1 in .env);
+// off, nothing is opened, the route answers 404 and index.html does not link it.
+function openCustomTheme(storeDir: string, withBody: boolean): CustomTheme | null {
+  if (!DASHBOARD_CUSTOM_THEME) return null
+  const file = join(storeDir, CUSTOM_THEME_FILE)
+  let fd: number | undefined
+  try {
+    if (!lstatSync(file).isFile()) return null
+    fd = openSync(file, THEME_OPEN_FLAGS)
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.nlink !== 1 || st.size < 1 || st.size > CUSTOM_THEME_MAX_BYTES) return null
+    let body: Buffer | null = null
+    if (withBody) {
+      const buf = Buffer.alloc(st.size)
+      let off = 0
+      while (off < buf.length) {
+        const n = readSync(fd, buf, off, buf.length - off, off)
+        if (n === 0) break
+        off += n
+      }
+      body = buf.subarray(0, off)
+    }
+    // nlink belongs to the inode, not to the moment of the open: a file opened while
+    // it had a second name (a hard link swapped in by rename) can drop back to
+    // nlink === 1 before the fstat above. So after the read, the path must still name
+    // this descriptor's file, and that must still be its only name (security review
+    // on #3283, swap race measured at ~2.5% leaks without this check, 0 with it).
+    const after = fstatSync(fd)
+    const now = lstatSync(file)
+    if (after.nlink !== 1 || now.ino !== st.ino || now.dev !== st.dev) return null
+    return { stat: st, body }
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd) } catch { /* already closed */ } }
+  }
+}
+
+// The theme's own sender (serveFile takes a path, which would be a second,
+// unchecked lookup). Same ETag shape and Cache-Control as serveFile gives a
+// versioned asset; no gzip (the file is at most 256 KiB and loaded once per
+// ?v= version).
+function sendCustomTheme(req: http.IncomingMessage, res: http.ServerResponse, theme: CustomTheme): void {
+  const etag = `"${theme.stat.mtimeMs}-${theme.stat.size}"`
+  const headers = {
+    ETag: etag,
+    'Last-Modified': theme.stat.mtime.toUTCString(),
+    'Cache-Control': 'private, max-age=86400',
+  }
+  if (etagMatches(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, headers)
+    res.end()
+    return
+  }
+  res.writeHead(200, { ...headers, 'Content-Type': MIME['.css'], 'X-Content-Type-Options': 'nosniff' })
+  res.end(theme.body)
+}
+
+function customThemeVersion(s: Stats): string {
+  return `${s.mtimeMs.toString(36)}-${s.size.toString(36)}`
+}
+
 const indexHtmlMemo = new Map<string, Buffer>()
 const INDEX_MEMO_MAX = 12
 
@@ -72,7 +166,7 @@ function indexMemoSet(key: string, buf: Buffer): void {
   indexHtmlMemo.set(key, buf)
 }
 
-function serveIndexHtml(ctx: RouteContext, webDir: string): void {
+function serveIndexHtml(ctx: RouteContext, webDir: string, storeDir: string): void {
   const { req, res } = ctx
   try {
     const filePath = join(webDir, 'index.html')
@@ -84,7 +178,10 @@ function serveIndexHtml(ctx: RouteContext, webDir: string): void {
     const encoding = pickEncoding(req, true)
     // All versioned asset tokens + compression variant form the index ETag:
     // cached index.html is invalidated whenever any ?v= URL or encoding changes.
-    const baseEtag = `${s.mtimeMs}-${s.size}-${appVer}-${cssVer}-${huVer}-${enVer}`
+    const theme = openCustomTheme(storeDir, false)?.stat ?? null
+    const themeTag = theme ? `-${customThemeVersion(theme)}` : ''
+    const langTag = huVer === '0' && enVer === '0' ? '' : `-${huVer}-${enVer}`
+    const baseEtag = `${s.mtimeMs}-${s.size}-${appVer}-${cssVer}${langTag}${themeTag}`
     const etag = encoding ? `"${baseEtag}-${encoding}"` : `"${baseEtag}"`
     const lastModified = s.mtime.toUTCString()
     if (etagMatches(req.headers['if-none-match'], etag)) {
@@ -100,7 +197,7 @@ function serveIndexHtml(ctx: RouteContext, webDir: string): void {
     const memoKey = `${filePath}:${BRAND_NAME}:${etag}`
     let body = indexMemoGet(memoKey)
     if (!body) {
-      const html = readFileSync(filePath, 'utf-8')
+      let html = readFileSync(filePath, 'utf-8')
         .replace(
           /(<script\s+(?:defer\s+)?src=")\/app\.js(")/,
           `$1/app.js?v=${appVer}$2`,
@@ -127,6 +224,15 @@ function serveIndexHtml(ctx: RouteContext, webDir: string): void {
           /(<meta name="apple-mobile-web-app-title" content=")[^"]*(">)/,
           `$1${escapeAttr(BRAND_NAME)}$2`,
         )
+      if (theme) {
+        // Inserted right after the style.css link so its [data-theme="custom"]
+        // block wins over :root at equal specificity. The id lets app.js see that
+        // the theme exists without a request of its own.
+        html = html.replace(
+          /(<link\s+rel="stylesheet"\s+href="\/style\.css[^"]*">)/,
+          `$1\n  <link rel="stylesheet" id="customThemeCss" href="/custom-theme.css?v=${customThemeVersion(theme)}">`,
+        )
+      }
       const raw = Buffer.from(html, 'utf-8')
       body = encoding ? compressBuffer(raw, encoding) : raw
       indexMemoSet(memoKey, body)
@@ -163,19 +269,27 @@ function escapeAttr(s: string): string {
 // Allowlist for the /avatars/ and /icons/ single-segment filename (mirrors the
 // NAME_RE + basename() guard in routes/docs.ts). Combined with the basename()
 // check below this blocks path traversal (../, absolute paths, nested
-// segments). Extensions cover every file shipped under web/avatars (png +
-// gallery.html) and web/icons (png); defense-in-depth, the pathname is already
-// WHATWG-normalized upstream.
-const STATIC_NAME_RE = /^[A-Za-z0-9._-]+\.(png|jpg|jpeg|webp|svg|ico|html)$/
+// segments). AVATARSROUTE1203: image names only (web/avatars and web/icons ship png only; the unreferenced
+// gallery.html is gone, and an HTML or SVG page there ran on the owner's origin); the content itself is checked by
+// serveContainedFile. Defense-in-depth, the pathname is already WHATWG-normalized upstream.
+const STATIC_NAME_RE = /^[A-Za-z0-9._-]+\.(png|jpg|jpeg|webp)$/
 
-export async function tryHandleStatic(ctx: RouteContext, webDir: string): Promise<boolean> {
+export async function tryHandleStatic(ctx: RouteContext, webDir: string, storeDir: string = STORE_DIR): Promise<boolean> {
   const { req, res, path } = ctx
 
-  if (path === '/' || path === '/index.html') { serveIndexHtml(ctx, webDir); return true }
+  if (path === '/' || path === '/index.html') { serveIndexHtml(ctx, webDir, storeDir); return true }
   // app.js/style.css URLs are versioned (?v=mtime-size, rewritten into
   // index.html above), so a long max-age is safe: any content change produces
   // a new URL. index.html itself stays no-cache.
   if (path === '/style.css') { serveFile(req, res, resolveWebAssetPath(webDir, 'style.css'), { cacheSeconds: 86400, allowBrotli: true }); return true }
+  if (path === '/custom-theme.css') {
+    // Exact path only; the URL's ?v= is not part of `path`. Versioned like
+    // style.css, so the same long max-age is safe.
+    const theme = openCustomTheme(storeDir, true)
+    if (theme) sendCustomTheme(req, res, theme)
+    else { res.writeHead(404); res.end() }
+    return true
+  }
   if (path === '/app.js') { serveFile(req, res, resolveWebAssetPath(webDir, 'app.js'), { cacheSeconds: 86400, allowBrotli: true }); return true }
   if (path === '/manifest.json') {
     // Brand the manifest (name/short_name -> BRAND_NAME, byte-preserving for the
@@ -219,7 +333,8 @@ export async function tryHandleStatic(ctx: RouteContext, webDir: string): Promis
     const langFile = path.replace('/lang/', '')
     // Allowlist: only the two known language files (no path traversal).
     if (langFile === 'hu.js' || langFile === 'en.js') {
-      serveFile(req, res, resolveWebAssetPath(webDir, join('lang', langFile)), { cacheSeconds: 86400, allowBrotli: true })
+      const assetPath = resolveWebAssetPath(webDir, join('lang', langFile))
+      serveContainedFile(req, res, dirname(assetPath), assetPath, 'js', { cacheSeconds: 86400 })
       return true
     }
     res.writeHead(404); res.end()
@@ -232,7 +347,8 @@ export async function tryHandleStatic(ctx: RouteContext, webDir: string): Promis
       res.writeHead(404); res.end()
       return true
     }
-    serveFile(req, res, join(webDir, 'avatars', avatarFile), { cacheSeconds: 3600 })
+    // AVATARSROUTE1203: a real image file under web/avatars, or the same bare 404 a missing one gets
+    serveContainedFile(req, res, join(webDir, 'avatars'), join(webDir, 'avatars', avatarFile), 'image', { cacheSeconds: 3600 })
     return true
   }
 
@@ -242,7 +358,7 @@ export async function tryHandleStatic(ctx: RouteContext, webDir: string): Promis
       res.writeHead(404); res.end()
       return true
     }
-    serveFile(req, res, join(webDir, 'icons', iconFile), { cacheSeconds: 3600 })
+    serveContainedFile(req, res, join(webDir, 'icons'), join(webDir, 'icons', iconFile), 'image', { cacheSeconds: 3600 })
     return true
   }
 

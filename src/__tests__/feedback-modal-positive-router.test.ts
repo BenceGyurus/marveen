@@ -18,13 +18,15 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
+vi.mock('../web/delivery-progress-runtime.js', () => ({ scheduleDeliveryProgressCheck: vi.fn() }))
+
 const mockGetPendingMessages = vi.fn()
 const mockMarkDelivered = vi.fn((..._a: unknown[]) => true)
 const mockMarkFailed = vi.fn((..._a: unknown[]) => true)
 const mockSessionExistsOnHost = vi.fn((..._a: unknown[]) => true)
 const mockIsReady = vi.fn(() => false)
 const mockClearModal = vi.fn(() => false)
-const mockSendPrompt = vi.fn(async () => 'sent' as const)
+const mockSendPrompt = vi.fn()
 
 vi.mock('../logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },

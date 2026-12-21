@@ -11,7 +11,6 @@ import {
   readSync,
   realpathSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -273,14 +272,22 @@ export function resolveHeadroomLauncher(
   rawCliBin: string,
   opts: { hasCustomBaseUrl?: boolean; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
 ): string {
+  const wrapper = resolveHeadroomWrap(cliType, opts)
+  return wrapper ? `${quoteShellPathIfNeeded(wrapper.bin)} wrap ${wrapper.target} --` : rawCliBin
+}
+
+export function resolveHeadroomWrap(
+  cliType: CliType,
+  opts: { hasCustomBaseUrl?: boolean; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
+): { bin: string; target: string } | null {
   const env = opts.env ?? process.env
   const headroomBin = resolveHeadroomBinary(opts)
-  if (!headroomBin) return rawCliBin
+  if (!headroomBin) return null
 
   // When a custom API base URL is injected (e.g. Ollama / OpenRouter / OPENAI_BASE_URL / GEMINI_API_BASE),
   // avoid overriding the configured endpoint with Headroom's local proxy unless explicitly forced.
   if (opts.hasCustomBaseUrl && env.MARVEEN_HEADROOM_WRAP_CUSTOM_URL !== '1') {
-    return rawCliBin
+    return null
   }
 
   const provider = providerRegistry.get(cliType)
@@ -298,8 +305,8 @@ export function resolveHeadroomLauncher(
     }
   }
 
-  if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) return rawCliBin
-  return `${quoteShellPathIfNeeded(headroomBin)} wrap ${target} --`
+  if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) return null
+  return { bin: headroomBin, target }
 }
 
 export function detectHeadroomInfo(opts: { env?: NodeJS.ProcessEnv; homeDir?: string } = {}): HeadroomToolInfo {
@@ -902,6 +909,10 @@ export function stampAgyWorkspaceTrust(dir: string, customSettingsPath?: string)
 }
 
 export function resolveCliBinary(cli: CliType): string | null {
+  if (cli === 'codex' && process.env.MARVEEN_CODEX_BIN) {
+    const envBin = process.env.MARVEEN_CODEX_BIN.trim()
+    if (envBin && existsSync(envBin)) return envBin
+  }
   const provider = providerRegistry.get(cli)
   const binName = provider?.binaryName ?? cli
   const fromPath = tryResolveFromPath(binName)
@@ -1023,6 +1034,7 @@ const agyAdapter: CliProviderAdapter = {
     const transcriptEvents: RawTranscriptEventItem[] = []
     const model = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined
     let isTurnActivity = false
+    let contextTokens: number | undefined
 
     if (type === 'USER_INPUT') {
       const rawContent = typeof entry.content === 'string' ? entry.content : ''
@@ -1035,6 +1047,9 @@ const agyAdapter: CliProviderAdapter = {
       }
     } else if (type === 'PLANNER_RESPONSE') {
       isTurnActivity = true
+      const input = Number(entry.input_tokens) || 0
+      const cached = Number(entry.cache_read_tokens) || 0
+      if (input + cached > 0 && Number.isSafeInteger(input + cached)) contextTokens = input + cached
       if (typeof entry.thinking === 'string' && entry.thinking.trim()) {
         transcriptEvents.push({
           ts: tsIso,
@@ -1067,6 +1082,7 @@ const agyAdapter: CliProviderAdapter = {
       tsIso,
       tsMs,
       ...(model !== undefined ? { model } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
       ...(isTurnActivity ? { isTurnActivity: true } : {}),
       timelineItems,
       transcriptEvents,

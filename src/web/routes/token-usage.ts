@@ -1,3 +1,5 @@
+import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   collectTokenUsage,
   getTokenSummary,
@@ -9,10 +11,51 @@ import {
 } from '../token-usage.js'
 import { json, jsonMaybeGzip } from '../http-helpers.js'
 import { logger } from '../../logger.js'
+import { agentConfigRoot, isKnownAgent, readAgentModel } from '../agent-config.js'
+import { readContextTokensFromProjectDir } from '../active-model.js'
+import { configDirFor } from '../main-transcript-root.js'
+import { getCliProvider } from '../../cli-providers.js'
+import { getCliTypeForModel } from '../../cli-detector.js'
+import { MAIN_AGENT_ID } from '../../config.js'
+import { readConfiguredMainModel } from '../channel-monitor.js'
 import type { RouteContext } from './types.js'
 
 export async function tryHandleTokenUsage(ctx: RouteContext): Promise<boolean> {
   const { req, res, path, method, url } = ctx
+
+  if (path === '/api/token-usage/context' && method === 'GET') {
+    const agent = url.searchParams.get('agent') || ''
+    if (!isKnownAgent(agent)) {
+      json(res, { error: 'Agent not found' }, 404)
+      return true
+    }
+    const cwd = agentConfigRoot(agent)
+    const model = agent === MAIN_AGENT_ID ? readConfiguredMainModel() : readAgentModel(agent)
+    const instructionFiles: { name: string; bytes: number }[] = []
+    const recorded = new Set<string>()
+    for (const name of getCliProvider(getCliTypeForModel(model)).instructionFiles) {
+      try {
+        const real = realpathSync(join(cwd, name))
+        if (recorded.has(real)) continue
+        const stat = statSync(real)
+        if (stat.isFile()) {
+          recorded.add(real)
+          instructionFiles.push({ name, bytes: stat.size })
+        }
+      } catch { /* a missing instructions file adds no context */ }
+    }
+    let projectMcpServers: number | null = null
+    try {
+      const file = join(cwd, '.mcp.json')
+      if (statSync(file).size <= 512 * 1024) {
+        const value = JSON.parse(readFileSync(file, 'utf8'))?.mcpServers
+        if (value && typeof value === 'object' && !Array.isArray(value)) projectMcpServers = Object.keys(value).length
+      }
+    } catch { /* unavailable project config is represented as null */ }
+    const contextTokens = readContextTokensFromProjectDir(cwd, configDirFor(agent))
+    json(res, { agent, model, instructionFiles, projectMcpServers, contextTokens })
+    return true
+  }
 
   if (path === '/api/token-usage/collect' && method === 'POST') {
     try {

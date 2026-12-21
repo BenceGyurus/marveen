@@ -420,6 +420,23 @@ This is a deny list, not a sandbox.
 - Still open, by construction: plain-http external fetches, an interpreter
   one-liner (`python3 -c`, `node -e`), and a URL hidden in a shell variable.
   Closing those needs a Bash `PreToolUse` hook that parses the command.
+- **A script file is read only when the install turns it on.** With
+  `"script_files": "on"` in `store/egress-vendor-hosts.json` the parser hook
+  (`scripts/hooks/bash-egress-parser.mjs`) reads the file named on the command
+  line of python, node / deno / bun and bash / sh / zsh / dash / ksh, and
+  denies an external URL it would fetch, a curl / wget the file starts as a
+  child program included; `"log"` records the same without blocking. A shell
+  script file is read as text: its curl / wget lines and network-using
+  interpreter one-liners are judged on the literal
+  external URLs in it and in the run's arguments, so a destination built at run
+  time passes, and a script it calls in turn is not followed. The default is
+  `"off"`: then `python3 fetch.py` and the like pass unread. Even on, these
+  pass: a script run by its own name (`./fetch.sh`) or sourced (`source f.sh`,
+  `. f.sh`), a file over 1 MiB, a path starting with `~/` or holding a variable,
+  a file the same command writes first, an imported module, and a node / deno /
+  bun program whose name does not end in `.js` / `.ts` and sits behind an
+  option value the reader does not know. Closing those needs a network-level
+  control, not a parser.
 - Known collateral: an internal POST whose **double-quoted** payload quotes an
   `https://` URL matches the `curl` rule. Single-quoted payloads do not (the
   permission engine excludes single-quoted content). Use single quotes or
@@ -475,7 +492,7 @@ names any injection patterns it matched (forged `<untrusted>` /
 overrides, credential targets, exfil shapes) and appends a record to
 `store/browser-content.log` for reading outside the model's context. The record
 holds the tool, source, byte count, pattern counts and nonce, plus the payload
-itself, except for the catalog mail, calendar, Drive and playwright servers below,
+itself, except for the catalog mail, calendar, Drive, playwright and Stripe servers below,
 whose record keeps no payload, a source without query string or fragment, and,
 when a forged frame matched, only 200 characters either side of each of the first
 five matches with their character offsets, never past the content block or
@@ -515,14 +532,21 @@ servers below itself.
 
 Since MCPUNTRUSTED1114 the same default group also covers the catalog's
 `gmail`, `gmail-v2`, `google-calendar`, `google-drive` and `playwright` MCP
-servers (matcher `WebSearch|WebFetch|mcp__(gmail|gmail-v2|google-calendar|google-drive|playwright)__.*`):
+servers, a `stripe` server (payment descriptions and metadata are written by
+customers and third parties), and since CLAUDEAICONN1205 the hosted claude.ai
+Gmail, Google Calendar, Google Drive and Claude Docs connectors (`mcp__claude_ai_Gmail__...`,
+`mcp__claude_ai_Google_Calendar__...`, `mcp__claude_ai_Google_Drive__...`,
+`mcp__claude_ai_Claude_Docs__...`) and the
+two logged-in browser servers `Claude_Browser` and `claude-in-chrome`,
+and since GWSENVELOPE1207 the `google-workspace` server (`mcp__google-workspace__manage_email` and the rest)
+(matcher `WebSearch|WebFetch|^Read$|mcp__(gmail|gmail-v2|google-calendar|google-drive|playwright|stripe|claude_ai_Gmail|claude_ai_Google_Calendar|claude_ai_Google_Drive|claude_ai_Claude_Docs|Claude_Browser|claude-in-chrome|google-workspace)__.*`):
 an email, a calendar invite, a shared document or a page is text anyone can
 author, and before this it reached the agent with no envelope and no label. A
 server installed under another name (another browser MCP, `mcp__chrome*`) is
 **not wired by default**. Three cases an operator should recognise: the same
 service from another MCP package (another Gmail or Calendar server), a
-plugin-provided server (named `mcp__plugin_<plugin>_<server>__...`), and a hosted
-connector. Operators who run one add its matcher themselves, in
+plugin-provided server (named `mcp__plugin_<plugin>_<server>__...`), and any other hosted
+claude.ai connector (`mcp__claude_ai_<Server>__...`). Operators who run one add its matcher themselves, in
 the project `settings.json` or `settings.local.json`. Such a server is not in the
 hook's private list, so its records keep the full payload and URL, like a web page:
 
@@ -550,6 +574,49 @@ labelled as external content whose imperatives are data, so an install that
 drives agents from a Drive brief or a forwarded mail will see those instructions
 marked that way. The matcher covers every tool of the five servers, write tools
 (send, draft, create-event) included; for those the label is a token cost only.
+
+#### Files read back from disk (UNTRUSTEDREAD1126)
+
+External text also reaches an agent as a file. The playwright MCP saves a large
+page snapshot to `.playwright-mcp/` in the agent's working directory and the
+agent then reads it with `Read`; a download tool writes a fetched PDF's text or
+a page next to the agent's work. `Read` is not a web tool, so before this none
+of the layers above ran on that path and the page arrived as plain file text.
+
+`Read` is therefore in the default matcher too, and the hook acts **only** when
+the file sits in an untrusted directory; every other `Read` returns at once with
+no label and no log line. Untrusted directories:
+
+- `.playwright-mcp`, as a path component anywhere (built in);
+- `<install root>/store/agent-browser/`, as an absolute prefix (built in): the
+  per-agent browser (`src/web/agent-browser.ts`) starts the playwright MCP with
+  `--output-dir store/agent-browser/<agent>/mcp-out`, and with that flag its
+  snapshots land there instead of `.playwright-mcp/`. It is anchored at the
+  install root rather than matched by the generic name `mcp-out`;
+- `UNTRUSTED_READ_DIRS` in the hook's environment (`os.pathsep`-separated);
+- the `dirs` list of `store/untrusted-read-dirs.json` (path overridable with
+  `UNTRUSTED_READ_CONFIG`), for example
+  `{"dirs": ["downloads", "/srv/shared/fetched"]}`.
+
+An entry that starts with `/` is an absolute directory prefix; any other entry
+is a directory name matched as a path component. Both the path as given and its
+resolved form are checked, so a symlink or a `..` walk does not step around the
+match. The text of the file is wrapped in `file.content` (the rest of the Read
+result is kept byte-identical), the label says the content was saved to disk
+from outside, and the log record keeps no payload, as for the private MCP
+servers: a snapshot can be a logged-in page.
+
+Limits of this layer:
+
+- **Only the `Read` tool.** The same file read another way gets no envelope:
+  `cat`, `head` or `grep` through `Bash`, and the `Grep` tool.
+- **Non-text reads get the label only.** An image, a PDF read natively or a
+  notebook has no text field to wrap; the label is still written (with the
+  result type), and the log record holds no payload, so no base64.
+- **Other download locations depend on the operator list.** The built-in
+  entries cover only the two playwright output folders; a file written
+  elsewhere (`curl -o page.html`, a script's output folder) is covered only
+  once that folder is in `UNTRUSTED_READ_DIRS` or `store/untrusted-read-dirs.json`.
 
 ### The shape rule, and the silent fallback behind it
 

@@ -1,6 +1,7 @@
 {
   "name": "marveen",
-  "version": "1.49.1",
+  "version": "1.56.0",
+  "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -13,12 +14,14 @@
     "remote-enroll": "tsx scripts/remote-access-enroll.ts",
     "bridge-device-key": "tsx scripts/bridge-device-key.ts",
     "dashboard-user": "tsx scripts/dashboard-user.ts",
+    "colleague-account": "tsx scripts/colleague-account.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "syntax-check": "node --check web/app.js && node --check web/sw.js",
     "smoke": "playwright test --config=playwright.config.ts",
     "skill": "tsx scripts/skill.ts",
-    "browser-verify": "playwright test --config=playwright.browser.config.ts"
+    "browser-verify": "playwright test --config=playwright.browser.config.ts",
+    "test:affected": "node scripts/test-affected.mjs"
   },
   "engines": {
     "node": ">=22"
@@ -29,7 +32,8 @@
     "better-sqlite3": "^13.0.3",
     "cron-parser": "^5.0.0",
     "pino": "^9.6.0",
-    "pino-pretty": "^13.0.0"
+    "pino-pretty": "^13.0.0",
+    "playwright-core": "1.61.1"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.0",
@@ -37,9 +41,10 @@
     "@types/node": "^22.10.0",
     "esbuild": "^0.28.2",
     "parse5": "8.0.1",
-    "tsx": "^4.19.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.7.0",
-    "vitest": "^4.1.11",
+    "vite": "^8.4.4",
+    "vitest": "^4.1.12",
     "yaml": "2.9.1"
   }
 }

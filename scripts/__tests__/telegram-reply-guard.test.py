@@ -332,6 +332,33 @@ def main():
         check(f"gromzo does NOT ask for chat_id=gz ({provider} configured)", "chat_id=gz" in r, False)
         check(f"gromzo does NOT name the configured tool ({provider})", SLACK_TOOL in r or TG_TOOL in r, False)
 
+    # 10c. GROMZOOWNERQUOTETEST1107: the Gromzo OWNER branch of the quote. A Gromzo row
+    # marked sender_role="owner" is quoted as is (the owner's words, not escaped, no
+    # "NEM a tulaj" label), and the reference is the ledger key, never a chat_id. The
+    # text holds characters escape_untrusted would turn into entities, so an escaped
+    # quote cannot pass for the verbatim one.
+    GZ_TEXT = 'nezd meg a <b>"fontos"</b> & surgos levelet'
+    db = fresh_db()
+    lib = load_lib(db)
+    lib.log_inbound(AGENT, "gz65f616902edb4df70eba", "gze3244e20d0b3c09f6ebb", GZ_TEXT,
+                    "2026-11-04T06:49:17.123Z", source="plugin:gromzo-channel:gromzo",
+                    sender_role="owner")
+    d, r, _ = run_hook(db, extra_env={"CHANNEL_PROVIDER": "telegram"})
+    check("gromzo owner row blocks", d, "block")
+    check("gromzo owner text quoted verbatim", f'"{GZ_TEXT}"' in r, True)
+    check("gromzo owner text not escaped", "&lt;b&gt;" in r or "&quot;" in r, False)
+    check("gromzo owner row not labelled 'NEM a tulaj'", "NEM a tulaj" in r, False)
+    check("gromzo owner reference is the ledger key", "(napló-kulcs: gz65f616902edb4df70eba)" in r, True)
+    check("gromzo owner reference is not a chat_id", "chat_id=gz" in r, False)
+    # Control: the same Gromzo text from a row without the owner role IS escaped and named.
+    db = fresh_db()
+    lib = load_lib(db)
+    lib.log_inbound(AGENT, "gz65f616902edb4df70eba", "gze3244e20d0b3c09f6ecc", GZ_TEXT,
+                    "2026-11-04T06:50:17.123Z", source="plugin:gromzo-channel:gromzo")
+    d, r, _ = run_hook(db, extra_env={"CHANNEL_PROVIDER": "telegram"})
+    check("gromzo role-less row: escaped (control)", "&lt;b&gt;" in r and f'"{GZ_TEXT}"' not in r, True)
+    check("gromzo role-less row: named 'NEM a tulaj' (control)", "NEM a tulaj" in r, True)
+
     # 11. Legacy row (source NULL, written before the column existed) -> still
     # blocks, and names the CONFIGURED channel's verified tool (Marveen 32905:
     # the #1606 provider, NOT the generic wording); with a provider whose tool is
@@ -488,6 +515,53 @@ def main():
     d, r, _ = run_hook(db)
     check("role NULL: blocks", d, "block")
     check("role NULL: neutral label, never the owner's", "korábbi sor, a feladó ismeretlen" in r, True)
+
+    # FORCEDREPLY1209: a Telegram group message (negative chat_id) owes no reply, so the stop is not blocked. An
+    # agent that only records in a group must be able to stay silent there.
+    for gid in ("-1001654782309", "-4123"):
+        db = fresh_db()
+        lib = load_lib(db)
+        lib.log_inbound(AGENT, gid, "1301", "mikor lesz kész a betonozás?", iso(now - 30),
+                        source="plugin:telegram:telegram", sender_id="2", sender_name="Kolléga", sender_role="paired")
+        d, _r, _ = run_hook(db)
+        check(f"group {gid}: an unanswered question does not block", d, None)
+        # Liveness control on the same DB: the same question in a private chat after it blocks, so the allow
+        # above is the group rule, not a hook that saw nothing.
+        lib.log_inbound(AGENT, "8695313113", "1302", "mikor lesz kész a betonozás?", iso(now - 20),
+                        source="plugin:telegram:telegram", sender_role="owner")
+        d, _r, _ = run_hook(db)
+        check(f"group {gid} control: the same question in a private chat blocks", d, "block")
+    # FORCEDREPLY1209 (Dani, review 6267891804): a group message after a private question must not hide it. The
+    # open question is the latest NON-group inbound; on the base it was the group row, and skipping that row
+    # allowed the stop while the private question stood unanswered.
+    db = fresh_db()
+    lib = load_lib(db)
+    lib.log_inbound(AGENT, "8695313113", "1311", "privát kérdés a gazdától", iso(now - 40),
+                    source="plugin:telegram:telegram", sender_role="owner")
+    lib.log_inbound(AGENT, "-1001654782309", "1312", "csoport-üzenet utána", iso(now - 20),
+                    source="plugin:telegram:telegram", sender_id="2", sender_name="Kolléga", sender_role="paired")
+    d, r, _ = run_hook(db)
+    check("private then group: the private question still blocks", d, "block")
+    check("private then group: the block names the private chat, not the group", "chat_id=8695313113" in r and "-1001654782309" not in r, True)
+    # Two group messages in a row: the selection walks past every group row, not just the latest one.
+    lib.log_inbound(AGENT, "-4123", "1313", "még egy csoport-üzenet", iso(now - 10),
+                    source="plugin:telegram:telegram", sender_id="3", sender_name="Másik", sender_role="paired")
+    d, r, _ = run_hook(db)
+    check("private then two groups: still blocks on the private question", d == "block" and "chat_id=8695313113" in r, True)
+    # A reply sent after both answers it (the same later-outbound rule as without groups).
+    lib.log_outbound(AGENT, "8695313113", "itt a válasz")
+    d, _r, _ = run_hook(db)
+    check("private then group, answered: allows", d, None)
+
+    g = load_lib(fresh_db())
+    import sqlite3
+    mem = sqlite3.connect(":memory:")
+    for cid, want in (("-1001654782309", True), ("-4123", True), (" -12 ", False), ("42", False),
+                      ("8695313113", False), ("", False), ("-", False), ("-12a", False),
+                      ("-1-2", False), ("--12", False), ("C0123ABC", False), ("D0123ABC", False), ("gz1", False)):
+        # GROUP_CHAT_SQL (also in src/db.ts): only a negative integer is a group chat.
+        sql = mem.execute(f"SELECT {g.GROUP_CHAT_SQL} FROM (SELECT ? AS chat_id)", (cid,)).fetchone()[0]
+        check(f"GROUP_CHAT_SQL({cid!r})", bool(sql), want)
 
     if FAILS:
         print(f"\n{len(FAILS)} FAILED: {FAILS}", file=sys.stderr)

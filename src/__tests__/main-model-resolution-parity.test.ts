@@ -206,7 +206,7 @@ describe('every respawn path asks the one resolver (RESPAWNMODEL807)', () => {
     expect(src).not.toMatch(/jq -r '\.model/)
   })
 
-  it('every buildMainSessionRespawnCmd call site passes model: readConfiguredMainModel()', () => {
+  it('every main session respawn uses the configured model', () => {
     const src = _rf(join(REPO_ROOT, 'src', 'web', 'channel-monitor.ts'), 'utf-8')
     // CALL sites only: `= buildMainSessionRespawnCmd({` -- the bare-substring
     // count also caught the definition and a comment mention (measured: 4 vs

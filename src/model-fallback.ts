@@ -12,6 +12,7 @@
 // clock, tmux, or the filesystem. The I/O (capture-pane, model write, restart)
 // lives in src/web/model-fallback-runner.ts; the config store lives in
 // src/web/model-fallback-store.ts.
+import { isValidModelId } from './model-id.js'
 
 // Resolved full model IDs, mirroring MODEL_ALIASES in src/web/agent-config.ts.
 // chain[0] is the primary (what we revert UP to); each subsequent entry is the
@@ -20,7 +21,7 @@
 export const DEFAULT_MODEL_CHAIN: readonly string[] = [
   'claude-opus-4-8[1m]',
   'claude-sonnet-5',
-  'claude-haiku-4-5-20251001',
+  'claude-haiku-4-5',
 ]
 
 // Revert only well after the typical 5-hour plan window so we do not climb back
@@ -30,6 +31,8 @@ export const DEFAULT_REVERT_AFTER_MINUTES = 330
 export interface ModelFallbackConfig {
   /** Master toggle. When false no agent is ever auto-switched. */
   enabled: boolean
+  /** Cross-provider handoff is an explicit opt-in for the main agent. */
+  allowCrossProvider?: boolean
   /** Primary-first model chain. Downgrades walk forward; revert goes to [0]. */
   chain: string[]
   /** Minutes a downgraded agent must stay limit-free before climbing back. */
@@ -48,7 +51,7 @@ export function normalizeModelFallbackConfig(raw: unknown): ModelFallbackConfig 
   const enabled = o.enabled === true
   let chain = DEFAULT_MODEL_FALLBACK.chain
   if (Array.isArray(o.chain)) {
-    const cleaned = o.chain.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+    const cleaned = [...new Set(o.chain.map(m => typeof m === 'string' ? m.trim() : m).filter(isValidModelId))]
     // A chain needs at least a primary + one fallback to be meaningful.
     if (cleaned.length >= 2) chain = cleaned
   }
@@ -56,7 +59,7 @@ export function normalizeModelFallbackConfig(raw: unknown): ModelFallbackConfig 
   if (typeof o.revertAfterMinutes === 'number' && Number.isFinite(o.revertAfterMinutes) && o.revertAfterMinutes > 0) {
     revertAfterMinutes = Math.floor(o.revertAfterMinutes)
   }
-  return { enabled, chain, revertAfterMinutes }
+  return { enabled, chain, revertAfterMinutes, ...(o.allowCrossProvider === true ? { allowCrossProvider: true } : {}) }
 }
 
 // The Claude Code usage-limit banner appears at the bottom of the pane (above
@@ -75,8 +78,21 @@ const USAGE_LIMIT_BANNER_REGION_LINES = 15
 //    "Session limit reached" panelnel a detektor nema maradt -- ez az az eset, aminek kiesés az ara.
 // A rebase (2026-08-19) elott a ket ag KULON-KULON javitotta ezt a regexet, es a sajat aganak
 // `hit ... limit` resze epp a masik meresét (session) ejtette volna ki. Ezert unio, nem valasztas.
+//
+// ISSUE2817 (marveen#2817, measured on a customer install 2026-11-15/16): unanchored, this matched a scheduled
+// task's own prompt that QUOTES the phrase ("... elfogy ('Usage limit reached' egy pane-ben) ..."): the failed
+// prompt stayed in the live region and the owner got an hourly "out of quota" notice while the real cause was a
+// revoked token. So the phrase must OPEN the line, the way EXTRA_USAGE_EXHAUSTED_RX is anchored: after indentation
+// and the glyphs Claude Code draws before its own output ("⎿", "●", "⚠"), optionally after the subject words the
+// banners start with ("Claude ", "Claude AI ", "You ", "You've ", "You have ", "Your ") or the "/" of "/upgrade".
+// NOT the ">" of the input prompt: a line the user or a scheduler typed is not a banner. The tail of the line is
+// left free on purpose: the measured banners continue ("· resets 5:50pm", ". Your limit will reset at 18:00",
+// "· continuing automatically at 6am · esc to cancel").
+// Dani's review of #2823 (strings extracted from the CC 2.1.325 binary, not measured in a pane): two more banner
+// openings, the goal-mode status "Goal paused · usage limit reached · ..." and the bracketed
+// "[Usage limit reached ... grace window active ...]". Neither can come from a quoted prompt line.
 const USAGE_LIMIT_RX =
-  /(usage limit reached|reached your (?:usage|weekly) limit|hit (?:your|the) (?:session|usage) limit|approaching (?:your )?(?:\w+ )?(?:usage|weekly) limit|usage limit (?:will )?reset|limit will reset at|\d+-hour limit reached|(?:weekly|session) limit reached|upgrade to increase your usage limit)/i
+  /^[\s⎿●⚠[]*(?:goal paused\s*[·∙•]\s*)?(?:claude (?:ai )?)?(?:you(?:['’]ve| have)? )?(?:your )?\/?(usage limit reached|reached your (?:usage|weekly) limit|hit (?:your|the) (?:session|usage) limit|approaching (?:your )?(?:\w+ )?(?:usage|weekly) limit|usage limit (?:will )?reset|limit will reset at|\d+-hour limit reached|(?:weekly|session) limit reached|upgrade to increase your usage limit)/i
 
 // The exhausted-extra-usage reply. Measured on the live install: the main
 // session answered 2798 turns with exactly this synthetic API-error message
@@ -103,6 +119,10 @@ const EXTRA_USAGE_EXHAUSTED_RX =
  */
 export function detectsUsageLimit(pane: string): boolean {
   return usageLimitBannerLine(pane) !== null
+}
+
+export function detectsAlternateUsageLimit(line: string): boolean {
+  return /^(?:usage_limit_reached\b|(?:⚠\s*)?individual quota reached\b|you(?:['’]ve| have) hit your usage limit\b)/i.test(line.trim())
 }
 
 /**

@@ -2,7 +2,8 @@
   "schedule": "0 9 * * 1",
   "agent": "{{MAIN_AGENT_ID}}",
   "enabled": true,
-  "type": "heartbeat",
-  "skipIfBusy": true,
+  "type": "command",
+  "command": "python3 {{PROJECT_ROOT}}/scripts/bumblebee-hygiene-scan.py",
+  "timeoutMs": 45000,
   "createdAt": 0
 }

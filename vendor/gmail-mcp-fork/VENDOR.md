@@ -1,7 +1,7 @@
 # Vendored: ArtyMcLabin/Gmail-MCP-Server (source tree)
 
 - **Upstream**: https://github.com/ArtyMcLabin/Gmail-MCP-Server (MIT)
-- **Pinned commit**: `83e8dafebc87dd3e6a26c04acb5ec6e199c1636e` (2026-08-12)
+- **Pinned commit**: `adf8b57e163f2d92af9eccc0a36db62159bab774` (2026-11-01, v1.2.4; previous pin 83e8dafe, 2026-08-12)
 - **Why source, not a bundle**: owner decision 2026-09-07 -- a source tree is
   auditable, a prebuilt dist is not. The dist/ here is built BY US from this
   exact source (`npm ci && npm run build`); anyone can rebuild and diff.
@@ -22,3 +22,5 @@ Rebuild: `cd vendor/gmail-mcp-fork && npm ci && npm run build`
 Run: `run.sh` (installs prod deps on first run, then execs `dist/index.js`).
 
 Local transport change: the stdio entry uses MCP TypeScript SDK 2.4.0 for both legacy initialization and 2026-07-28 discovery.
+
+Local security dependency upgrade (2026-12-20): upgraded `zod` to `^4.6.7` (replaced `zod-to-json-schema` with Zod v4 native `z.toJSONSchema`), `googleapis` to `^191.0.0`, `google-auth-library` to `^11.4.1` (options-object `OAuth2Client` constructor), `engines.node` to `>=22`, `@types/node` to `^22.0.0`, and `vitest` to `^5.1.2`; removed unused `mcp-evals`; added isolated `vitest.config.ts`; rebuilt `dist/`. Note: building with `googleapis@191` type definitions uses ~1.7 GB heap (`NODE_OPTIONS="--max-old-space-size=2048" npm run build`).

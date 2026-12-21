@@ -10,9 +10,13 @@
 // branch is empty and the answer is the vector branch alone: its ranking, cut at
 // its similarity floor.
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import Database from 'better-sqlite3'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   initDatabase, getDb, hybridSearch, vectorSimilarityFloor, clearMemoryCache,
-  forgetCachedEmbedding, getEmbeddingCacheSize,
+  forgetCachedEmbedding, getEmbeddingCacheSize, getAgentMemories, saveAgentMemory,
 } from '../db.js'
 
 const DIM = 8
@@ -148,6 +152,51 @@ describe('vectorSearch with the parsed-vector cache', () => {
     await vectorBranch('cache', q, 5)
     const embeddingParses = parse.mock.calls.filter(([text]) => typeof text === 'string' && [...stored.values()].includes(text))
     expect(embeddingParses).toHaveLength(0)
+  })
+
+  it('invalidates shared listings without discarding decoded vectors', async () => {
+    await vectorBranch('cache', vec(7), 5)
+    const size = getEmbeddingCacheSize()
+    expect(size).toBeGreaterThan(0)
+    getAgentMemories('cache')
+    const { id } = saveAgentMemory('other', 'new shared row', 'shared')
+    expect(getEmbeddingCacheSize()).toBe(size)
+    expect(getAgentMemories('cache').map(row => row.id)).toContain(id)
+    await new Promise(resolve => setImmediate(resolve))
+  })
+
+  it('reads legacy JSON and new BLOBs together with the same visibility filters', async () => {
+    queryVector = [1, 0, 0]
+    const shared = saveAgentMemory('other', 'binary row', 'shared').id
+    const privateId = saveAgentMemory('other', 'private binary row', 'warm').id
+    const older = insert('cache', 'warm', '[1,0,0]')
+    await new Promise(resolve => setImmediate(resolve))
+    const hits = await vectorBranch('cache', queryVector, 10)
+    expect(hits.map(hit => hit.id)).toEqual(expect.arrayContaining([shared, older]))
+    expect(hits.map(hit => hit.id)).not.toContain(privateId)
+  })
+
+  it('sees a same-length BLOB rewrite committed on another SQLite connection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'memory-vector-cache-'))
+    const path = join(dir, 'memory.db')
+    try {
+      initDatabase(path)
+      const { id } = saveAgentMemory('cache', 'binary row', 'warm')
+      queryVector = [1, 0, 0]
+      await new Promise(resolve => setImmediate(resolve))
+      expect(await vectorBranch('cache', queryVector, 10)).toEqual([{ id, similarity: 1 }])
+      const external = new Database(path)
+      try {
+        external.prepare('UPDATE memories SET embedding = ? WHERE id = ?')
+          .run(Buffer.from('000000000000803f00000000', 'hex'), id)
+      } finally {
+        external.close()
+      }
+      expect(await vectorBranch('cache', queryVector, 10)).toEqual([])
+    } finally {
+      getDb().close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('a vector rewritten to another byte length is picked up by the fingerprint', async () => {

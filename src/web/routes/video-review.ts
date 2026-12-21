@@ -1,5 +1,6 @@
 import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs'
 import { extname, join, sep } from 'node:path'
+import { pipeline } from 'node:stream'
 import { atomicWriteFileSync } from '../atomic-write.js'
 import { json, readBody, RequestBodyTooLargeError, serveFile } from '../http-helpers.js'
 import { resolveWebAssetPath } from './static.js'
@@ -52,6 +53,9 @@ async function readJson(ctx: RouteContext): Promise<unknown> {
   return JSON.parse(buf.toString('utf8'))
 }
 
+// pipeline (not pipe) so a read failure after the headers went out (the file
+// swapped for a directory, EACCES, removed) destroys this response instead of
+// raising an unhandled stream 'error' that takes the dashboard down.
 function streamVideo(ctx: RouteContext, abs: string): void {
   const { req, res } = ctx
   const size = statSync(abs).size
@@ -66,12 +70,12 @@ function streamVideo(ctx: RouteContext, abs: string): void {
   if (range) {
     res.writeHead(206, { ...base, 'Content-Range': `bytes ${range.start}-${range.end}/${size}`, 'Content-Length': String(range.end - range.start + 1) })
     if (req.method === 'HEAD') { res.end(); return }
-    createReadStream(abs, { start: range.start, end: range.end }).pipe(res)
+    pipeline(createReadStream(abs, { start: range.start, end: range.end }), res, () => {})
     return
   }
   res.writeHead(200, { ...base, 'Content-Length': String(size) })
   if (req.method === 'HEAD') { res.end(); return }
-  createReadStream(abs).pipe(res)
+  pipeline(createReadStream(abs), res, () => {})
 }
 
 export async function tryHandleVideoReview(ctx: RouteContext, webDir: string): Promise<boolean> {

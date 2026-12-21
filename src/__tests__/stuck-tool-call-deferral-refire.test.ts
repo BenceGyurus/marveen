@@ -32,7 +32,7 @@ vi.mock('node:child_process', () => ({
   },
 }))
 vi.mock('../logger.js', () => ({ logger: { info: h.info, warn: h.warn, error: vi.fn(), debug: h.debug } }))
-vi.mock('../platform.js', () => ({ makeLazyBinResolver: () => () => '/usr/bin/tmux', resolveFromPath: () => '/usr/bin/tmux' }))
+vi.mock('../platform.js', () => ({ resolveFromPath: () => '/usr/bin/tmux' }))
 vi.mock('../config.js', () => ({ PROJECT_ROOT: '/nonexistent-project-root', STORE_DIR: '/nonexistent-store-dir' }))
 // The watcher also imports the sub-agent sweep's helpers (SUBWAIT925); they are
 // mocked inert here so this file only drives the main session's checkSession.
@@ -178,5 +178,33 @@ describe('wiring: every deferring guard stores the spell through deferVerdict()'
       const tail = src.slice(at, src.indexOf('return', at))
       expect(tail, needle).toContain('deferVerdict(session, next)')
     }
+  })
+})
+
+describe('#2989: the recovery WARN names what the idle-prompt guard saw', () => {
+  const recoveryWarn = () => h.warn.mock.calls.find(c => String(c[1]).includes('recovering main channels session'))?.[0] as Record<string, unknown> | undefined
+
+  it('carries the guard\'s pane state and the bottom of the same capture', async () => {
+    await drive(30)
+    expect(h.times).toEqual([FIRST_VERDICT_MS])
+    const fields = recoveryWarn()
+    expect(fields?.paneState).toBe('unknown')   // FROZEN_PANE has no idle footer
+    expect(fields?.paneTail).toBe(FROZEN_PANE.trimEnd())
+  })
+
+  it('a pane drawn high logs its last 8 drawn lines, not the blank rows below them', async () => {
+    const scrollback = Array.from({ length: 12 }, (_, i) => `scrollback ${i}`).join('\n')
+    h.pane = `${scrollback}\n${FROZEN_PANE}${'\n'.repeat(20)}`
+    await drive(30)
+    const tail = String(recoveryWarn()?.paneTail).split('\n')
+    expect(tail).toHaveLength(8)
+    expect(tail[0]).toBe('scrollback 8')
+    expect(tail.pop()).toBe('✻ Baked for 20s')
+  })
+
+  it('a null capture at the verdict poll ends the spell instead of reaching the WARN', async () => {
+    await drive(10, i => { h.pane = (i === 7 ? null : FROZEN_PANE) as string })
+    expect(h.resume).not.toHaveBeenCalled()
+    expect(recoveryWarn()).toBeUndefined()
   })
 })

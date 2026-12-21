@@ -151,12 +151,12 @@ describe('backfillEmbeddings', () => {
 
     // No assertion on count here: it depends on whether Ollama is reachable.
     // We just assert no exception is thrown and the row is still valid.
-    const rowAfter = db.prepare('SELECT embedding FROM memories WHERE id = ?').get(id) as { embedding: string | null }
-    // Embedding is either still null (Ollama unreachable) or a valid JSON array string.
+    const rowAfter = db.prepare('SELECT embedding FROM memories WHERE id = ?').get(id) as { embedding: Buffer | null }
+    // If the backend answers, the row carries packed Float32 values.
     if (rowAfter.embedding !== null) {
-      expect(() => JSON.parse(rowAfter.embedding!)).not.toThrow()
-      const parsed = JSON.parse(rowAfter.embedding!)
-      expect(Array.isArray(parsed)).toBe(true)
+      expect(Buffer.isBuffer(rowAfter.embedding)).toBe(true)
+      expect(rowAfter.embedding.length).toBeGreaterThan(0)
+      expect(rowAfter.embedding.length % 4).toBe(0)
     }
   })
 })

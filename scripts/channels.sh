@@ -66,6 +66,8 @@ _guard_sender() {
 # token and fight over the same getUpdates slot, 409 Conflict in a loop.
 if [ -f "$INSTALL_DIR/.env" ]; then
   MAIN_AGENT_ID="$(grep -E '^MAIN_AGENT_ID=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2-)"
+  # MAINSTATEOBS1212: opt-in (default OFF) to load the agent-state-observer mod into this session; only the literal 1.
+  MAIN_AGENT_STATE_OBSERVER="$(grep -E '^MAIN_AGENT_STATE_OBSERVER=' "$INSTALL_DIR/.env" | head -1 | cut -d= -f2-)"
   # Read for _guard_sender() below: it decides whether this script's guard
   # alerts may be sent under the guard's own name or must use the main agent's
   # id. Same read shape as the keys around it, and NOT exported, for the reason
@@ -355,11 +357,16 @@ _resolve_main_model_raw() {
   # probe exactly as on the TS side (empty = unmeasured).
   # The probe needs the SAME binary the launch runs. The watchdogs call this
   # seam under a narrow launchd PATH, so after PATH try the dirs the TS side
-  # probes (platform.ts KNOWN_BIN_DIRS); a miss is unmeasured = fail-open.
+  # probes (platform.ts knownBinDirs(): the custom Homebrew prefix bin, from
+  # scripts/lib/helper-path.sh helper_brew_prefix_bin by the rule of the block
+  # below marked ISSUE1968BREWPREFIX, right after ~/.local/bin); a miss is
+  # unmeasured = fail-open.
   local _claude="${CLAUDE:-}"
   [ -z "$_claude" ] && _claude="$(command -v claude 2>/dev/null || true)"
   if [ -z "$_claude" ]; then
-    for _c in "$HOME/.local/bin/claude" "$HOME/.bun/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude /usr/bin/claude /bin/claude; do
+    local _bpc
+    _bpc="$(. "$INSTALL_DIR/scripts/lib/helper-path.sh" 2>/dev/null && helper_brew_prefix_bin)" || _bpc=""
+    for _c in "$HOME/.local/bin/claude" ${_bpc:+"$_bpc/claude"} "$HOME/.bun/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude /usr/bin/claude /bin/claude; do
       [ -x "$_c" ] && { _claude="$_c"; break; }
     done
   fi
@@ -785,6 +792,7 @@ fi
 . "$INSTALL_DIR/scripts/main-extra-plugins-settings.sh"
 # shellcheck disable=SC2086 # word-split on purpose: space-separated plugin ids
 EXTRA_SETTINGS_FLAG="$(main_extra_settings_flag "$INSTALL_DIR" "$PLUGIN_ID" $CHANNEL_PLUGINS_EXTRA)"
+EXTRA_SETTINGS_FLAG="${EXTRA_SETTINGS_FLAG}$(main_disallowed_tools_flag "$INSTALL_DIR")"
 
 # ROOT-CAUSE NOTE (kali-linux WSL, claude-code 2.1.152, 2026-05-27):
 # Inbound MCP notifications from the `--channels` plugin go through a SECOND
@@ -798,6 +806,13 @@ EXTRA_SETTINGS_FLAG="$(main_extra_settings_flag "$INSTALL_DIR" "$PLUGIN_ID" $CHA
 # replies. Fix is to add the plugin to managed-settings.json (requires sudo).
 # Once that's done, the dev-channels flag is unnecessary -- this is why
 # the earlier DEVCHANNELS_FLAG block was removed.
+#
+# CHANALLOWGUARD1209: say it at launch when the list exists and leaves the primary plugin out (a set-up step for
+# another channel wrote such a list on 2026-12-09, and the next restart was deaf). A warning only: a session that
+# can still answer is better than none, and the dashboard's channel drop guard alerts the owner.
+if [ -n "$PLUGIN_ID" ] && . "$INSTALL_DIR/scripts/channel-allowlist-warn.sh" 2>/dev/null; then
+  channel_allowlist_warning "$INSTALL_DIR" "$PLUGIN_ID" >&2 || true
+fi
 
 # Extra safety net for existing installs whose tmux server already has a
 # polluted global env -- scrub channel tokens so new child sessions don't
@@ -822,7 +837,7 @@ unset TMUX
 # NATIVECLAUDEFIRST1011 (#1896): $HOME/.local/bin leads, so `command -v claude`
 # below picks the install user's native launcher (~/.local/bin/claude) over a
 # Homebrew/npm copy in /opt/homebrew/bin -- the order the dashboard's launchd
-# PATH and platform.ts KNOWN_BIN_DIRS already use. With /opt/homebrew/bin first,
+# PATH and platform.ts knownBinDirs() already use. With /opt/homebrew/bin first,
 # a Mac that also had an older shared claude there ran the main session on that
 # one while the sub-agents ran the native build, and claude_is_native looked at
 # the wrong binary. Every other directory keeps its relative order.
@@ -836,12 +851,12 @@ unset TMUX
 BREW_PREFIX_BIN=""
 while IFS= read -r -d : _bp_dir; do
   case "$_bp_dir" in
-    /*/opt/node@[0-9]/bin|/*/opt/node@[0-9][0-9]/bin) ;;
+    /?*/opt/node@[0-9]/bin|/?*/opt/node@[0-9][0-9]/bin) ;;
     *) continue ;;
   esac
   _bp_bin="${_bp_dir%/opt/node@*/bin}/bin"
   case "$_bp_bin" in
-    /opt/homebrew/bin|/usr/local/bin) continue ;;
+    /opt/homebrew/bin|/usr/local/bin|/usr/bin|/bin) continue ;;
   esac
   if [ -d "$_bp_bin" ]; then
     BREW_PREFIX_BIN="$_bp_bin:"
@@ -1405,7 +1420,7 @@ if [ -n "$_node_bin" ] && [ -f "$INSTALL_DIR/dist/web/agent-process.js" ]; then
   # for ANY future writer to the contract descriptor. Anything that is not the contract line is ignored,
   # and a non-empty output with no contract line in it is reported LOUDLY, because
   # that is the shape that silently disables isolation.
-  _cfg_raw="$("$_node_bin" "$INSTALL_DIR/scripts/main-agent-isolated-config.mjs" "$CHANNEL_PROVIDER" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
+  _cfg_raw="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-isolated-config.mjs" "$CHANNEL_PROVIDER" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
   _cfg_line="$(printf '%s\n' "$_cfg_raw" | grep -m1 -E '^(explicit|rotated|isolated|token)	/' || true)"
   if [ -n "$_cfg_raw" ] && [ -z "$_cfg_line" ]; then
     echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: WARN main-agent-isolated-config.mjs printed output with NO contract line -- isolation skipped. Raw first line: $(printf '%s\n' "$_cfg_raw" | head -1)" >> "$INSTALL_DIR/store/channels-failures.log"
@@ -1470,7 +1485,7 @@ if [ -n "$_node_bin" ] && [ -f "$INSTALL_DIR/dist/web/agent-process.js" ]; then
   # No contract line (no node / stale dist) = the bash fallback below (B's rule), never a guess.
   _ma_mode=""; _ma_dir=""
   if [ -n "$CFG_ENV" ]; then _ma_mode="$_cfg_mode"; _ma_dir="$_cfg_dir"; fi
-  _ma_line="$("$_node_bin" "$INSTALL_DIR/scripts/main-agent-auth.mjs" "$_ma_mode" "$_ma_dir" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
+  _ma_line="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-auth.mjs" "$_ma_mode" "$_ma_dir" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
   _ma_line="$(printf '%s\n' "$_ma_line" | grep -m1 -E '^main-auth	' || true)"
   if [ -n "$_ma_line" ]; then
     IFS='	' read -r _ma_tag MAIN_AUTH_CONFIGURED MAIN_AUTH_EFFECTIVE MAIN_AUTH_CONFLICT MAIN_AUTH_FAILED <<EOF_MA
@@ -1585,7 +1600,9 @@ EOF_MA
     # arg makes it fall back to ~/.claude.json (the standard path).
     _cp_cfg_dir=""
     [ -d "${_cfg_dir:-}" ] && _cp_cfg_dir="${_cfg_dir:-}"
-    _cp_env="$("$_node_bin" "$INSTALL_DIR/scripts/main-agent-custom-provider.mjs" "$_cp_cfg_dir" 2>>"$INSTALL_DIR/store/channels-failures.log")"
+    # CUSTPROVFD3-1125: the prefix on fd 3, the helper's stdout and stderr to the failures log (the isolated-config
+    # contract above): a line a dist module logs to fd 1 can never become part of the launch command.
+    _cp_env="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-custom-provider.mjs" "$_cp_cfg_dir" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2)"
     _cp_rc=$?
     if [ "$_cp_rc" -ne 0 ]; then
       echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: main-agent-custom-provider exited $_cp_rc -- customProvider configured but broken; aborting to avoid silent wrong-backend launch (see channels-failures.log)" >> "$INSTALL_DIR/store/channels-failures.log"
@@ -1593,6 +1610,10 @@ EOF_MA
     fi
     if [ -n "$_cp_env" ]; then
       CUSTOM_PROVIDER_ENV="$_cp_env"
+      # HOSTINGERROUTER1122: the provider's model comes as ANTHROPIC_MODEL in the env above. A --model flag (from
+      # MAIN_AGENT_MODEL, .claude/settings.json or the shipped default) would override it and send the provider a model
+      # it may not serve, so with a custom provider the flag is dropped.
+      MODEL_FLAG=""
       echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: main-agent custom-provider env injected" >> "$INSTALL_DIR/store/channels-failures.log"
     fi
     unset _cp_env _cp_rc _cp_cfg_dir
@@ -1741,6 +1762,69 @@ export "$STATE_ENV_VAR"="$MAIN_CHAN_DIR"
 STATE_DIR_ENV="export ${STATE_ENV_VAR}=$(sh_single_quote "$MAIN_CHAN_DIR") && "
 # gromzo has no channel state dir (no token, no access.json): nothing to export (GROMZONOPROVIDER1108).
 [ "$CHANNEL_PROVIDER" = "gromzo" ] && STATE_DIR_ENV=""
+# TEAMSAPPROVECARD1118: the main agent's Teams plugin (0.3.3+) forwards a click on the dashboard's email approval card
+# to this URL and never hands it to the session (claude-channel-teams docs/approval-cards.md). The plugin accepts only a
+# loopback URL (127.0.0.1, [::1], localhost), so the URL names the loopback address the dashboard listens on for its
+# WEB_HOST. Measured with node 22 on macOS: an unset/empty WEB_HOST, 127.0.0.1, 0.0.0.0 and :: all answer on 127.0.0.1;
+# ::1 answers only on [::1]; localhost binds whichever address the resolver gives first (::1 on macOS), so it stays
+# localhost and the plugin's fetch resolves it the same way (Bun tried both addresses). A dashboard bound to one
+# non-loopback address is not reachable on loopback: nothing is exported, and the plugin answers such a click with its
+# fixed "decide on the dashboard" card.
+if [ "$CHANNEL_PROVIDER" = "teams" ]; then
+  _approval_port="$(grep -E '^WEB_PORT=' "$INSTALL_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r"'"'"' ')"
+  case "$_approval_port" in ''|*[!0-9]*) _approval_port=3420 ;; esac
+  _approval_host="$(grep -E '^WEB_HOST=' "$INSTALL_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r"'"'"' ')"
+  case "$_approval_host" in
+    ''|127.0.0.1|0.0.0.0|::) _approval_origin="127.0.0.1" ;;
+    ::1|'[::1]') _approval_origin="[::1]" ;;
+    localhost) _approval_origin="localhost" ;;
+    *) _approval_origin="" ;;
+  esac
+  if [ -n "$_approval_origin" ]; then
+    STATE_DIR_ENV="${STATE_DIR_ENV}export MARVEEN_APPROVAL_URL=$(sh_single_quote "http://${_approval_origin}:${_approval_port}/api/approvals/teams-card-action") && "
+  else
+    echo "[channels] TEAMSAPPROVECARD1118: WEB_HOST=$_approval_host is not loopback; Teams approval-card clicks are not forwarded"
+  fi
+fi
+# TEAMSAPPROVECARD1118 end
+
+# MAINSTATEOBS1212: the agent-state-observer mod for the main session, so the dashboard's quota reading has a
+# mod-state file from the agent that spends the quota. Opt-in: MAIN_AGENT_STATE_OBSERVER=1 in .env (default OFF).
+# The prefix is the very text sub-agents get (stateObserverLaunchEnv, via scripts/main-agent-state-observer.mjs):
+# CLAUDE_CODE_PLUGIN_DIRS + MARVEEN_AGENT_ID + MARVEEN_STATE_OBSERVER_DIR. No other mod uses CLAUDE_CODE_PLUGIN_DIRS
+# in this command (measured by grep 2026-12-12), so there is nothing to append to. Flag off, CLI below 2.1.287 or
+# unmeasurable, no node/dist, or any helper failure: the prefix stays empty and the session starts as before. The
+# contract rides fd 3 (see main-agent-isolated-config.mjs). Accepted: ONE line that starts `export CLAUDE_CODE_PLUGIN_DIRS=`,
+# ends ` && ` and carries no `;`, `&`, `|` or backtick between the two (the helper quotes its own output, so a
+# legitimate value never has them). A flag that is set but is not the literal 1 (e.g. a CRLF-saved `1`) logs one line.
+STATE_OBSERVER_ENV=""
+if [ -n "$MAIN_AGENT_STATE_OBSERVER" ] && [ "$MAIN_AGENT_STATE_OBSERVER" != "1" ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: MAIN_AGENT_STATE_OBSERVER is set but is not the literal 1 (a CRLF-saved .env line?) -- observer off." >> "$INSTALL_DIR/store/channels-failures.log"
+fi
+if [ "$MAIN_AGENT_STATE_OBSERVER" = "1" ]; then
+  if [ -n "$_node_bin" ] && [ -f "$INSTALL_DIR/dist/web/state-observer.js" ] && [ -f "$INSTALL_DIR/scripts/main-agent-state-observer.mjs" ]; then
+    _so_raw="$(MARVEEN_CONTRACT_FD=3 "$_node_bin" "$INSTALL_DIR/scripts/main-agent-state-observer.mjs" "$MAIN_AGENT_STATE_OBSERVER" "${MAIN_AGENT_ID:-marveen}" "$CLAUDE" 3>&1 2>>"$INSTALL_DIR/store/channels-failures.log" 1>&2 || true)"
+    case "$_so_raw" in
+      "export CLAUDE_CODE_PLUGIN_DIRS="*" && ")
+        _so_core="${_so_raw#export CLAUDE_CODE_PLUGIN_DIRS=}"
+        _so_core="${_so_core% && }"
+        if [ "$(printf '%s\n' "$_so_raw" | wc -l | tr -d ' ')" = "1" ] && ! printf '%s' "$_so_core" | grep -q '[;&|`]'; then
+          STATE_OBSERVER_ENV="$_so_raw"
+        else
+          echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: WARN main-agent-state-observer.mjs printed a multi-line or command-separator value -- observer skipped." >> "$INSTALL_DIR/store/channels-failures.log"
+        fi
+        ;;
+      "") ;;
+      *) echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: WARN main-agent-state-observer.mjs printed an unexpected value -- observer skipped." >> "$INSTALL_DIR/store/channels-failures.log" ;;
+    esac
+    unset _so_raw _so_core
+    # Fold the prefix into STATE_DIR_ENV (the main session's env-export prefix, which the Teams block above already
+    # extends the same way): both launch commands and every source pin on them stay byte-identical.
+    STATE_DIR_ENV="${STATE_DIR_ENV}${STATE_OBSERVER_ENV}"
+  else
+    echo "$(date '+%Y-%m-%d %H:%M:%S') channels.sh: MAIN_AGENT_STATE_OBSERVER=1 but node or the dist build is missing -- observer skipped." >> "$INSTALL_DIR/store/channels-failures.log"
+  fi
+fi
 
 # P1 FIX: put the Claude auth token into the tmux SERVER global env BEFORE
 # new-session. A new session inherits the tmux SERVER's global environment, not
@@ -2036,6 +2120,12 @@ esac
 # polluted earlier.
 # Headroom context optimizer wrapper (`headroom wrap claude --` / `headroom wrap codex --`) when installed, enabled, healthy, and supported.
 MAIN_LAUNCH_CMD=""
+_alt_telegram_env="unset MARVEEN_HEADLESS_TELEGRAM TELEGRAM_STATE_DIR && "
+_alt_telegram_codex=""
+if [ "$CHANNEL_PROVIDER" = "telegram" ] && [ "${CHANNEL_UNCONFIGURED:-0}" != "1" ]; then
+  _alt_telegram_env="unset MARVEEN_HEADLESS_TELEGRAM && export TELEGRAM_STATE_DIR=$(sh_single_quote "$MAIN_CHAN_DIR") && "
+  _alt_telegram_codex="-c $(sh_single_quote 'mcp_servers.marveen_telegram.env_vars=["TELEGRAM_STATE_DIR"]') "
+fi
 if [ "$MAIN_CLI_TYPE" = "codex" ]; then
   prepare_alt_cli_workspace "$INSTALL_DIR" "codex"
   _codex_cmd="$(sh_single_quote "$CODEX_BIN")"
@@ -2062,7 +2152,7 @@ if [ "$MAIN_CLI_TYPE" = "codex" ]; then
     [ -n "$_ev" ] && _alt_env="${_alt_env}export ${_ek}=$(sh_single_quote "$_ev") && "
   done
   AUTH_PANE_ENV="" STATE_DIR_ENV="" CFG_ENV="" AUTH_POST_ENV="" CUSTOM_PROVIDER_ENV="" GROMZO_ENV="" MODEL_FLAG="" CHANNELS_ARG=""
-  MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_codex_path_prefix}${_codex_cmd} --dangerously-bypass-approvals-and-sandbox ${CODEX_MODEL_FLAG}"
+  MAIN_ALT_LAUNCH_CMD="${_alt_telegram_env}${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_codex_path_prefix}${_codex_cmd} ${_alt_telegram_codex}--dangerously-bypass-approvals-and-sandbox ${CODEX_MODEL_FLAG}"
   unset _codex_cmd _codex_dir _codex_path_prefix _alt_env _ek _ev
 elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
   prepare_alt_cli_workspace "$INSTALL_DIR" "agy"
@@ -2075,7 +2165,7 @@ elif [ "${MAIN_CLI_TYPE:-claude}" = "agy" ]; then
     [ -n "$_ev" ] && _alt_env="${_alt_env}export ${_ek}=$(sh_single_quote "$_ev") && "
   done
   AUTH_PANE_ENV="" STATE_DIR_ENV="" CFG_ENV="" AUTH_POST_ENV="" CUSTOM_PROVIDER_ENV="" GROMZO_ENV="" MODEL_FLAG="" CHANNELS_ARG=""
-  MAIN_ALT_LAUNCH_CMD="${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_agy_path_prefix}$(sh_single_quote "$AGY_BIN") --dangerously-skip-permissions ${AGY_MODEL_FLAG}"
+  MAIN_ALT_LAUNCH_CMD="${_alt_telegram_env}${_alt_env}unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY && ${_agy_path_prefix}$(sh_single_quote "$AGY_BIN") --dangerously-skip-permissions ${AGY_MODEL_FLAG}"
   unset _agy_dir _agy_path_prefix _alt_env _ek _ev
 else
   case "${MARVEEN_HEADROOM:-1}" in
@@ -2094,6 +2184,8 @@ else
   esac
   MAIN_ALT_LAUNCH_CMD=""
 fi
+
+unset _alt_telegram_env _alt_telegram_codex
 
 # Ensure channel-coordinator is active for non-Claude orchestrators (Codex / Antigravity)
 # that have no native `--channels` poller and depend on coordinator backfill + MCP telegram_reply.

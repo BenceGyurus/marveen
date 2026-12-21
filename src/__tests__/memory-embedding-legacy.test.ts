@@ -38,7 +38,7 @@ function legacyDb(dir: string) {
 
 function row(id: number) {
   return getDb().prepare('SELECT embedding, embedding_model FROM memories WHERE id = ?').get(id) as
-    { embedding: string | null; embedding_model: string | null }
+    { embedding: string | Buffer | null; embedding_model: string | null }
 }
 
 let queryVector: number[] = VECTOR
@@ -83,7 +83,7 @@ describe('database from before the embedding_model column', () => {
 
       queryVector = [9, 8, 7]
       await backfillEmbeddings()
-      expect(row(withVector)).toEqual({ embedding: JSON.stringify([9, 8, 7]), embedding_model: 'legacy-model-b' })
+      expect(row(withVector)).toEqual({ embedding: Buffer.from('00001041000000410000e040', 'hex'), embedding_model: 'legacy-model-b' })
       expect(await ids()).toContain(withVector)
     } finally {
       initDatabase(':memory:')

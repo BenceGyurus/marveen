@@ -305,7 +305,10 @@ describe('the dashboard respawn: the step sits in the built command, after the e
   })
   it('the three respawn-pane sites use the built command as is; the old before-respawn clear is gone', () => {
     const src = readFileSync(join(REPO, 'src', 'web', 'channel-monitor.ts'), 'utf8')
-    expect(src.split("execFileSync(tmuxBin(), ['respawn-pane', '-k', '-t', exactTmuxTarget(MAIN_CHANNELS_SESSION), claudeCmd]").length - 1).toBe(3)
+    // ASYNCHARDRESTART1205: the hard restart's fresh respawn runs the same call through the async execFile.
+    const respawnCall = "(tmuxBin(), ['respawn-pane', '-k', '-t', exactTmuxTarget(MAIN_CHANNELS_SESSION), claudeCmd]"
+    expect(src.split('execFileSync' + respawnCall).length - 1).toBe(2)
+    expect(src.split('await execFileAsyncCm' + respawnCall).length - 1).toBe(1)
     expect(src.match(/const claudeCmd = buildMainSessionRespawnCmd\(\{/g)?.length).toBe(3)
     expect(src).not.toContain('clearGromzoNeedsAuthBeforeRespawn')
   })
@@ -322,7 +325,7 @@ describe('channel-watchdog.sh and stuck-modal-guard.sh: the step in their respaw
       expect(src).toMatch(new RegExp(`GROMZO_NA_STEP="\\$\\(gromzo_needs_auth_pane_step "\\$INSTALL_DIR" "\\$${chanVar}"\\)"`))
       const cmd = src.split('\n').filter((l) => /RESPAWN_CMD="export PATH=/.test(l))
       expect(cmd.length).toBe(1)
-      expect(cmd[0]).toContain(`\${PANE_AUTH_POST}\${GROMZO_ENV}\${GROMZO_NA_STEP}${claudeVar}`)
+      expect(cmd[0]).toContain(`\${PANE_AUTH_POST}\${CUSTOM_PROVIDER_ENV}\${GROMZO_ENV}\${GROMZO_NA_STEP}${claudeVar}`)
       // the step is computed after the channels arg is final and before the respawn command is built
       const at = src.indexOf('GROMZO_NA_STEP="$(')
       expect(at).toBeGreaterThan(src.lastIndexOf(`${chanVar}=`))

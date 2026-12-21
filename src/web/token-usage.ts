@@ -1,4 +1,4 @@
-import { statSync, readdirSync, existsSync, realpathSync } from 'node:fs'
+import { statSync, readdirSync, existsSync, realpathSync, globSync, lstatSync } from 'node:fs'
 import { encodeClaudeProjectDir } from '../claude-project-dir.js'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
@@ -7,11 +7,13 @@ import { createInterface } from 'node:readline'
 import { getDb } from '../db.js'
 import { logger } from '../logger.js'
 import { BOT_NAME, MAIN_AGENT_ID, PROJECT_ROOT } from '../config.js'
-import { listAgentNames } from './agent-config.js'
+import { listAgentNames, readAgentEngineConfigSafe } from './agent-config.js'
 import { resolveAgentConfigDirForRead } from './claude-plans.js'
 import { mainConfigRoots } from './inbound-probe.js'
 import { toolInputPreview } from './tool-input-preview.js'
 import { resolveMainAgentRotatedConfigDir } from './agent-process.js'
+import { getCliProvider } from '../cli-providers.js'
+import { createAlternateUsageParser, type AlternateUsageProvider } from './alternate-token-usage.js'
 
 const PROJECTS_DIR = join(homedir(), '.claude', 'projects')
 
@@ -270,6 +272,85 @@ interface ParsedCall {
   messageId?: string | null
 }
 
+interface AlternateTranscript {
+  file: string
+  provider: AlternateUsageProvider
+  agent?: string
+  sessionId?: string
+}
+
+function discoverAlternateTranscripts(agents: ReadonlyMap<string, string>): AlternateTranscript[] {
+  const files = new Map<string, AlternateTranscript>()
+  const codexHomes = new Set([join(homedir(), '.codex')])
+  if (process.env.CODEX_HOME) codexHomes.add(process.env.CODEX_HOME)
+  for (const agent of agents.values()) {
+    if (agent === MAIN_AGENT_ID) continue
+    try {
+      const { engine, codexConfigDir } = readAgentEngineConfigSafe(agent)
+      if (engine === 'codex' && codexConfigDir) codexHomes.add(codexConfigDir)
+    } catch { /* a missing or unconfirmed seat adds no source */ }
+  }
+  for (const home of codexHomes) {
+    const root = join(home, 'sessions')
+    for (const path of globSync('*/*/*/rollout-*.jsonl', { cwd: root })) {
+      const candidate = join(root, path)
+      try { if (!lstatSync(candidate).isFile()) continue } catch { continue }
+      const file = realOrSelf(candidate)
+      files.set(file, { file, provider: 'codex' })
+    }
+  }
+  const agy = getCliProvider('agy')
+  for (const [cwd, agent] of agents) {
+    const found = agy.findTranscript(cwd, homedir())
+    if (!found) continue
+    const file = realOrSelf(found.file)
+    // The path is brain/<id>/.system_generated/logs/transcript.jsonl.
+    const sessionId = basename(join(file, '../../..'))
+    const existing = files.get(file)
+    // Ambiguous ownership is left unattributed rather than double-counted.
+    files.set(file, { file, provider: 'agy', sessionId, agent: existing && existing.agent !== agent ? undefined : agent })
+  }
+  return [...files.values()]
+}
+
+async function parseAlternateJsonlFile(
+  source: AlternateTranscript,
+  agents: ReadonlyMap<string, string>,
+  fromLine: number,
+  fileSize: number,
+): Promise<{ calls: ParsedCall[]; linesRead: number; attributed: boolean }> {
+  const { file, provider } = source
+  const calls: ParsedCall[] = []
+  let agent = source.agent
+  let sessionId = source.sessionId || basename(file, '.jsonl')
+  let lineNo = 0
+  let linesRead = 0
+  const parse = createAlternateUsageParser(provider)
+  const reader = createInterface({
+    input: createReadStream(file, { encoding: 'utf-8', end: fileSize - 1 }),
+    crlfDelay: Infinity,
+  })
+  for await (const line of reader) {
+    lineNo++
+    let entry: Record<string, unknown>
+    try { entry = JSON.parse(line) } catch { continue }
+    if (!entry || typeof entry !== 'object') continue
+    linesRead = lineNo
+    if (provider === 'codex' && entry.type === 'session_meta') {
+      const meta = entry.payload as { cwd?: unknown; id?: unknown } | null
+      agent = typeof meta?.cwd === 'string' ? agents.get(meta.cwd) ?? agents.get(realOrSelf(meta.cwd)) : undefined
+      if (!agent) break
+      if (typeof meta?.id === 'string' && meta.id) sessionId = meta.id
+    }
+    // Keep reading counters up to the cursor so the first new record contributes
+    // a delta, even when Codex has duplicated the previous record.
+    const usage = parse(entry)
+    if (lineNo <= fromLine || !agent || !usage) continue
+    calls.push({ ...usage, agent, sessionId: `${provider}:${sessionId}`, contentPreview: '', toolName: null })
+  }
+  return { calls, linesRead, attributed: agent !== undefined }
+}
+
 /**
  * Collapse transcript rows that belong to the same assistant turn (same
  * message id) into a single row, so a tool-calling turn is counted ONCE.
@@ -410,42 +491,51 @@ export async function collectTokenUsage(): Promise<{ inserted: number; files: nu
       thinking_tokens = CASE WHEN (token_usage.thinking_tokens IS NULL OR token_usage.thinking_tokens = 0) AND excluded.thinking_tokens > 0 THEN excluded.thinking_tokens ELSE token_usage.thinking_tokens END
   `)
 
-  for (const source of sources) {
-    const files = findJsonlFiles(source.projectDir)
-    for (const file of files) {
-      let fileSize: number
-      try { fileSize = statSync(file).size } catch { continue }
+  const agents = new Map([[realOrSelf(PROJECT_ROOT), MAIN_AGENT_ID],
+    ...listAgentNames().map(name => [realOrSelf(join(PROJECT_ROOT, 'agents', name)), name] as const)])
+  const transcripts = sources.flatMap(source => findJsonlFiles(source.projectDir)
+    .map(file => ({ file, agent: source.agent, provider: 'claude' as const })))
+  const alternate = discoverAlternateTranscripts(agents)
+  for (const source of [...transcripts, ...alternate]) {
+    const { file } = source
+    let fileSize: number
+    try {
+      const stat = source.provider === 'claude' ? statSync(file) : lstatSync(file)
+      if (!stat.isFile() || stat.size === 0) continue
+      fileSize = stat.size
+    } catch { continue }
 
-      const cursor = getCursor.get(file) as { last_line: number; last_size: number } | undefined
-      if (cursor && cursor.last_size === fileSize) continue
+    const cursor = getCursor.get(file) as { last_line: number; last_size: number } | undefined
+    if (cursor && cursor.last_size === fileSize) continue
 
-      const fromLine = (cursor && cursor.last_size <= fileSize) ? cursor.last_line : 0
+    const fromLine = (cursor && cursor.last_size <= fileSize) ? cursor.last_line : 0
 
-      try {
-        const { calls, linesRead } = await parseJsonlFile(file, source.agent, fromLine)
+    try {
+      const { calls, linesRead, attributed } = source.provider === 'claude'
+        ? { ...await parseJsonlFile(file, source.agent, fromLine), attributed: true }
+        : await parseAlternateJsonlFile(source, agents, fromLine, fileSize)
 
-        if (calls.length > 0) {
-          const tx = db.transaction(() => {
-            for (const c of calls) {
-              insertCall.run(
-                c.agent, c.sessionId, c.timestamp,
-                c.inputTokens, c.outputTokens,
-                c.cacheReadTokens, c.cacheCreationTokens,
-                c.thinkingTokens, c.model,
-                c.contentPreview || null, c.toolName,
-              )
-            }
-            setCursor.run(file, linesRead, fileSize)
-          })
-          tx()
-          totalInserted += calls.length
-        } else {
+      if (calls.length > 0) {
+        const tx = db.transaction(() => {
+          for (const c of calls) {
+            insertCall.run(
+              c.agent, c.sessionId, c.timestamp,
+              c.inputTokens, c.outputTokens,
+              c.cacheReadTokens, c.cacheCreationTokens,
+              c.thinkingTokens, c.model,
+              c.contentPreview || null, c.toolName,
+            )
+          }
           setCursor.run(file, linesRead, fileSize)
-        }
-        totalFiles++
-      } catch (err) {
-        logger.warn({ err, file }, 'Token usage parse failed')
+        })
+        tx()
+        totalInserted += calls.length
+      } else {
+        setCursor.run(file, attributed ? linesRead : 0, fileSize)
       }
+      if (attributed) totalFiles++
+    } catch (err) {
+      logger.warn({ err, file }, 'Token usage parse failed')
     }
   }
 

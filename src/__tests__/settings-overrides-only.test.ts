@@ -345,6 +345,24 @@ describe('script parity with the store', () => {
     }
   })
 
+  // MAINEXTRAHOOKS1123 (a): the db-write-gate reads the owner's EXTRA_HOOKS_MAIN_AGENT_WRITE switch straight from the
+  // overrides file; it must open the extras pair to the main agent exactly when the store (the extras loader's view)
+  // says "on", for every override / .env state: a .env "on" counts for neither.
+  it('scripts/hooks/db-write-gate.mjs mainExtraHooksWriteOn (EXTRA_HOOKS_MAIN_AGENT_WRITE)', async () => {
+    const { mainExtraHooksWriteOn } = await import(pathToFileURL(join(ROOT, 'scripts', 'hooks', 'db-write-gate.mjs')).href)
+    const K = 'EXTRA_HOOKS_MAIN_AGENT_WRITE'
+    const states: Array<Record<string, string> | 'unreadable' | null> = [null, 'unreadable', { K: 'on' }, { K: 'off' }, { K: ' ON ' }, { K: 'yes' }, { K: '' }]
+    const envs: Array<Record<string, string>> = [{}, { K: 'on' }, { K: 'off' }]
+    for (const ov of states) {
+      for (const env of envs) {
+        const o = sub(ov, K)
+        const e = Object.fromEntries(Object.entries(env).map(([, v]) => [K, v]))
+        const want = storeView(K, o, e).trim().toLowerCase() === 'on'
+        expect(mainExtraHooksWriteOn(install(o, e)), JSON.stringify([o, e])).toBe(want)
+      }
+    }
+  })
+
   it('scripts/hooks/ledger-capture.py SLACK_OWNER_USER_ID (None is the store\'s empty default)', () => {
     const hook = join(ROOT, 'scripts', 'hooks', 'ledger-capture.py')
     const py = [
@@ -427,6 +445,94 @@ describe('script parity with the store', () => {
   })
 
 
+  // DCEXT1111: patch-discord-plugin.py reads DISCORD_PLUGIN_EXT and DISCORD_OWNER_USER_ID (both overrides-only) and
+  // the plain DISCORD_BACKFILL flag: each must be what the store answers, never a loosening .env line.
+  it('the patch-discord-plugin.py mirror (DISCORD_PLUGIN_EXT / DISCORD_OWNER_USER_ID / DISCORD_BACKFILL)', () => {
+    const script = join(ROOT, 'scripts', 'patch-discord-plugin.py')
+    const py = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("pdp", sys.argv[1])',
+      'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)',
+      'on, ext = m.settings(sys.argv[2])',
+      'print(json.dumps([on, ext["ownerUserId"], ext["backfill"]]))',
+    ].join('\n')
+    const on = (v: string) => ['1', 'true', 'yes', 'on'].includes(v.trim().toLowerCase())
+    const SNOW = /^[1-9][0-9]{16,19}$/
+    const vals = ['1', '0', 'true', 'off', '', '290903699524550656', ' 290903699524550656 ', '-5', 'zoli']
+    const states: Array<Record<string, string> | 'unreadable' | null> = [null, 'unreadable', ...vals.map(v => ({ v }))]
+    const envs: Array<Record<string, string>> = [{}, ...['0', '1', '111111111111111111'].map(v => ({ v }))]
+    for (const ov of states) {
+      for (const env of envs) {
+        const keyed = (k: string) => [sub(ov, k), Object.fromEntries(Object.entries(env).map(([, v]) => [k, v]))] as const
+        const [oe, ee] = keyed('DISCORD_PLUGIN_EXT')
+        const [oo, eo] = keyed('DISCORD_OWNER_USER_ID')
+        const [ob, eb] = keyed('DISCORD_BACKFILL')
+        const owner = storeView('DISCORD_OWNER_USER_ID', oo, eo).trim()
+        const want = [on(storeView('DISCORD_PLUGIN_EXT', oe, ee)), SNOW.test(owner) ? owner : '', on(storeView('DISCORD_BACKFILL', ob, eb))]
+        const got = [0, 1, 2].map(i => {
+          const [o, e] = [[oe, ee], [oo, eo], [ob, eb]][i]
+          const root = install(o as Record<string, string> | 'unreadable' | null, e as Record<string, string>)
+          return JSON.parse(execFileSync('python3', ['-c', py, script, root], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }))[i]
+        })
+        expect(got, JSON.stringify([ov, env])).toEqual(want)
+      }
+    }
+  })
+
+  // DCEXT1111 B1: DISCORD_CHANNEL_POLICY is overrides-only too; the mirror must pass on exactly the store's object.
+  it('the patch-discord-plugin.py mirror (DISCORD_CHANNEL_POLICY)', () => {
+    const script = join(ROOT, 'scripts', 'patch-discord-plugin.py')
+    const py = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("pdp", sys.argv[1])',
+      'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)',
+      'print(json.dumps(m.settings(sys.argv[2])[1]["channelPolicy"]))',
+    ].join('\n')
+    const K = 'DISCORD_CHANNEL_POLICY'
+    const good = JSON.stringify({ '1438000000000000700': { allowRoles: ['1438000000000009001'] } })
+    const states: Array<Record<string, string> | 'unreadable' | null> = [null, 'unreadable', { v: good }, { v: '' }, { v: '{ bad' }, { v: '[1]' }, { v: ` ${good} ` }]
+    const envs: Array<Record<string, string>> = [{}, { v: good }]
+    for (const ov of states) {
+      for (const env of envs) {
+        const o = sub(ov, K)
+        const e = Object.fromEntries(Object.entries(env).map(([, v]) => [K, v]))
+        const stored = String(storeView(K, o, e)).trim()
+        let want: unknown = {}
+        try { const p = JSON.parse(stored); if (p && typeof p === 'object' && !Array.isArray(p)) want = p } catch { /* junk: nothing used */ }
+        const got = JSON.parse(execFileSync('python3', ['-c', py, script, install(o, e)], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }))
+        expect(got, JSON.stringify([ov, env])).toEqual(want)
+      }
+    }
+  })
+
+  // DISCORDVOICE1204: DISCORD_VOICE and DISCORD_VOICE_CHANNELS are overrides-only; a .env line never turns voice on
+  // or adds a channel.
+  it('the patch-discord-plugin.py mirror (DISCORD_VOICE / DISCORD_VOICE_CHANNELS)', () => {
+    const script = join(ROOT, 'scripts', 'patch-discord-plugin.py')
+    const py = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("pdp", sys.argv[1])',
+      'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)',
+      'v = m.settings(sys.argv[2])[1]["voice"]',
+      'print(json.dumps([v["enabled"], v.get("channels", [])]))',
+    ].join('\n')
+    const on = (v: string) => ['1', 'true', 'yes', 'on'].includes(v.trim().toLowerCase())
+    const VC = '1400000000000000101'
+    const states: Array<Record<string, string> | 'unreadable' | null> = [null, 'unreadable', ...['1', '0', 'on', '', 'x'].map(v => ({ v }))]
+    const envs: Array<Record<string, string>> = [{}, { v: '1' }]
+    for (const ov of states) {
+      for (const env of envs) {
+        const o = sub(ov, 'DISCORD_VOICE')
+        const e = Object.fromEntries(Object.entries(env).map(([, v]) => ['DISCORD_VOICE', v]))
+        const oc = o && typeof o === 'object' ? { ...o, DISCORD_VOICE_CHANNELS: VC } : o
+        const root = install(oc, { ...e, DISCORD_VOICE_CHANNELS: '1400000000000000102' })
+        const enabled = on(storeView('DISCORD_VOICE', o, e))
+        const got = JSON.parse(execFileSync('python3', ['-c', py, script, root], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }))
+        expect(got, JSON.stringify([ov, env])).toEqual([enabled, enabled ? [VC] : []])
+      }
+    }
+  })
+
   it('ledger-capture keeps the .env for ALLOWED_CHAT_ID (no registry key)', () => {
     const hook = join(ROOT, 'scripts', 'hooks', 'ledger-capture.py')
     const py = [
@@ -451,18 +557,26 @@ describe('grep guard: script mentions of overrides-only keys', () => {
     'scripts/lib/owner-chat.sh', // OWNER_ALERT_CHAT_ID mirror, parity-tested above
     'scripts/lib/owner_chat.py', // OWNER_ALERT_CHAT_ID mirror, parity-tested above
     'scripts/hooks/marveen-commands.py', // TELEGRAM_OWNER_USER_ID mirror, parity-tested above
+    'scripts/patch-discord-plugin.py', // DISCORD_PLUGIN_EXT / DISCORD_OWNER_USER_ID mirror, parity-tested above
+    'scripts/bash-sandbox-sync.mjs', // BASH_SANDBOX_AGENTS through dist/web/bash-sandbox.js (WDSANDBOXMARKER1119)
   ])
   // file -> pinned mention count (comments and messages only, measured 2026-11-04)
   const MENTION_ONLY: Record<string, number> = {
     'scripts/vault-headers-helper.mjs': 1,
     'scripts/vault-resolve.mjs': 1,
-    'scripts/watchdog.sh': 1,
+    // WDSANDBOXMARKER1119: + a log line naming BASH_SANDBOX_AGENTS; the list is read by scripts/bash-sandbox-sync.mjs
+    'scripts/watchdog.sh': 2,
     'scripts/self-pace-gate.mjs': 1,
     'scripts/notify.sh': 1,
-    'scripts/hooks/db-write-gate.mjs': 2,
+    // WDSANDBOXMARKER1119: + a comment on the protected store/bash-sandbox directory
+    // MAINEXTRAHOOKS1123: + 5 EXTRA_HOOKS_MAIN_AGENT_WRITE (comments, and the EXTRA_HOOKS_SWITCH constant that
+    // mainExtraHooksWriteOn reads, an override-only mirror parity-tested above; the full deny texts are in the docs)
+    'scripts/hooks/db-write-gate.mjs': 8,
     // ISSUE2556X: a comment and a log line; both read through owner-chat.sh / owner_chat.py (the mirrors above)
     'scripts/main-inbox-observer.sh': 2,
     'scripts/hooks/persona-change-notify.py': 1,
+    // DISCORDVOICE1204: a comment naming DISCORD_VOICE; the switch is read by scripts/patch-discord-plugin.py
+    'scripts/install-voice.sh': 1,
     // VAULTSZELES826 PR-A: the header comment names VAULT_ACL_AGENT_MODE; the script reads the LOG, never the setting
     'scripts/vault-acl-suggest.mjs': 1,
     // the docstring names NOTIFY_SLACK_TARGET; the brake never reads it, notify.sh (above) resolves the channel

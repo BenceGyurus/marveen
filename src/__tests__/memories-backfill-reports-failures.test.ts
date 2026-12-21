@@ -86,8 +86,8 @@ describe('backfillEmbeddings() result', () => {
     const ok = insertUnembedded('embeds fine')
     const bad = insertUnembedded('FAIL this one')
     expect(await backfillEmbeddings()).toEqual({ attempted: 2, embedded: 1, failed: 1 })
-    const get = (id: number) => (getDb().prepare('SELECT embedding FROM memories WHERE id = ?').get(id) as { embedding: string | null }).embedding
-    expect(JSON.parse(get(ok)!)).toEqual([0.1, 0.2, 0.3])
+    const get = (id: number) => (getDb().prepare('SELECT embedding FROM memories WHERE id = ?').get(id) as { embedding: Buffer | null }).embedding
+    expect(get(ok)).toEqual(Buffer.from('cdcccc3dcdcc4c3e9a99993e', 'hex'))
     expect(get(bad)).toBeNull()
   })
 })

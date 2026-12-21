@@ -5,13 +5,17 @@
  * in MCP config files, CLI arguments, or agent environments.
  */
 
-import { ProtocolError, ProtocolErrorCode, Server } from '@modelcontextprotocol/server'
-import { serveStdio } from '@modelcontextprotocol/server/stdio'
-import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs'
-import { basename, dirname, extname, join, resolve } from 'node:path'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
-import { listTelegramImages, readTelegramImage } from './telegram-image-cache.mjs'
+import { listTelegramImages, readTelegramImage, telegramImageMimeType } from './telegram-image-cache.mjs'
+
+let humanizeOutboundCopy = (text) => ({ text, changed: false, rulesApplied: [] })
+try {
+  const mod = await import('./lib/human-copy-filter.mjs')
+  if (typeof mod.humanizeOutboundCopy === 'function') humanizeOutboundCopy = mod.humanizeOutboundCopy
+} catch { /* standalone script copy without scripts/lib falls back to passthrough */ }
 
 const SERVER_NAME = 'marveen_telegram'
 const SERVER_VERSION = '1.0.0'
@@ -35,9 +39,9 @@ function candidateStateDirs(projectRoot) {
   const home = homedir()
   const out = []
   if (explicit) out.push(explicit)
+  out.push(join(projectRoot, '.claude', 'channels', 'telegram'))
   out.push(join(projectRoot, 'store', '.claude-channels', 'telegram'))
   out.push(join(projectRoot, 'store', '.channels', 'telegram'))
-  out.push(join(projectRoot, '.claude', 'channels', 'telegram'))
   out.push(join(home, '.claude', 'channels', 'telegram'))
   return out
 }
@@ -67,41 +71,44 @@ function resolveTelegramCredentials(projectRoot = DEFAULT_PROJECT_ROOT) {
   const scoped = process.env.MARVEEN_HEADLESS_TELEGRAM === '1'
   const dirs = candidateStateDirs(projectRoot)
   let token = null
-  let allowFrom = new Set()
-  const groupChats = new Set()
+  let hasAccess = false
+  const allowFrom = new Set()
 
   for (const dir of dirs) {
-    if (!token) {
-      token = readEnvKeyFromFile(join(dir, '.env'), 'TELEGRAM_BOT_TOKEN')
-    }
+    token = readEnvKeyFromFile(join(dir, '.env'), 'TELEGRAM_BOT_TOKEN')
+    if (!token) continue
     const accessPath = join(dir, 'access.json')
-    if (allowFrom.size === 0 && isRegularFile(accessPath)) {
+    hasAccess = existsSync(accessPath)
+    if (isRegularFile(accessPath)) {
       try {
         const parsed = JSON.parse(readFileSync(accessPath, 'utf-8'))
         const list = Array.isArray(parsed?.allowFrom) ? parsed.allowFrom : []
-        for (const item of list) {
-          const s = String(item).trim()
-          if (s) allowFrom.add(s)
-        }
-        if (parsed?.groups && typeof parsed.groups === 'object') {
-          for (const chatId of Object.keys(parsed.groups)) {
-            groupChats.add(chatId)
-            if (scoped) allowFrom.add(chatId)
+        if (parsed.dmPolicy !== 'disabled') {
+          for (const item of list) {
+            const id = String(item).trim()
+            if (id) allowFrom.add(id)
           }
         }
-      } catch { /* ignore */ }
+        if (parsed?.groups && typeof parsed.groups === 'object') {
+          for (const [chatId, group] of Object.entries(parsed.groups)) {
+            if (group?.requireMention !== false) continue
+            allowFrom.add(chatId)
+          }
+        }
+      } catch { /* malformed access leaves the allowlist empty */ }
     }
+    break
   }
 
   if (!token && !scoped) {
     token = readEnvKeyFromFile(join(projectRoot, '.env'), 'TELEGRAM_BOT_TOKEN')
   }
-  if (allowFrom.size === 0 && !scoped) {
+  if (allowFrom.size === 0 && !scoped && !hasAccess) {
     const allowedChat = readEnvKeyFromFile(join(projectRoot, '.env'), 'ALLOWED_CHAT_ID')
     if (allowedChat && allowedChat !== '0') allowFrom.add(allowedChat)
   }
 
-  return { token, allowFrom, scoped, groupChats }
+  return { token, allowFrom }
 }
 
 function splitChunks(text, limit = TELEGRAM_MAX_CHUNK) {
@@ -120,13 +127,14 @@ function splitChunks(text, limit = TELEGRAM_MAX_CHUNK) {
 
 async function sendTelegramReply(args) {
   const rawChatId = String(args?.chat_id ?? '').trim()
-  const text = String(args?.text ?? '')
+  const rawText = String(args?.text ?? '')
+  const text = humanizeOutboundCopy(rawText).text
   const replyToRaw = args?.reply_to_message_id ?? args?.reply_to
   const replyTo = replyToRaw !== undefined && replyToRaw !== null && String(replyToRaw).trim() !== ''
     ? Number(replyToRaw)
     : undefined
 
-  const { token, allowFrom, scoped } = resolveTelegramCredentials()
+  const { token, allowFrom } = resolveTelegramCredentials()
   const chatId = rawChatId || (allowFrom.size === 1 ? Array.from(allowFrom)[0] : '')
   if (!chatId || !SAFE_CHAT_ID_RE.test(chatId)) {
     throw new Error('Invalid or missing chat_id')
@@ -134,7 +142,7 @@ async function sendTelegramReply(args) {
   if (!token) {
     throw new Error('TELEGRAM_BOT_TOKEN not configured on host')
   }
-  if ((scoped || allowFrom.size > 0) && !allowFrom.has(chatId)) {
+  if (!allowFrom.has(chatId)) {
     throw new Error(`chat_id ${chatId} is not in allowFrom`)
   }
   if (!text.trim()) {
@@ -142,11 +150,13 @@ async function sendTelegramReply(args) {
   }
 
   const chunks = splitChunks(text)
+  const threadId = Number(args?.message_thread_id)
   const sentIds = []
   for (let i = 0; i < chunks.length; i++) {
     const payload = {
       chat_id: chatId,
       text: chunks[i],
+      ...(Number.isSafeInteger(threadId) && threadId > 0 ? { message_thread_id: threadId } : {}),
     }
     if (i === 0 && Number.isInteger(replyTo) && replyTo > 0) {
       payload.reply_to_message_id = replyTo
@@ -155,6 +165,7 @@ async function sendTelegramReply(args) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15_000),
     })
     const data = await res.json().catch(() => ({}))
     if (!res.ok || !data?.ok) {
@@ -166,24 +177,17 @@ async function sendTelegramReply(args) {
   return `sent (message_id: ${sentIds.join(', ') || 'ok'})`
 }
 
-const MIME_BY_EXT = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-}
-
 async function sendTelegramPhoto(args) {
   const rawChatId = String(args?.chat_id ?? '').trim()
   const photoPath = String(args?.photo_path ?? '').trim()
-  const caption = String(args?.caption ?? '').trim()
+  const rawCaption = String(args?.caption ?? '').trim()
+  const caption = rawCaption ? humanizeOutboundCopy(rawCaption).text.trim() : ''
   const replyToRaw = args?.reply_to_message_id ?? args?.reply_to
   const replyTo = replyToRaw !== undefined && replyToRaw !== null && String(replyToRaw).trim() !== ''
     ? Number(replyToRaw)
     : undefined
 
-  const { token, allowFrom, scoped } = resolveTelegramCredentials()
+  const { token, allowFrom } = resolveTelegramCredentials()
   const chatId = rawChatId || (allowFrom.size === 1 ? Array.from(allowFrom)[0] : '')
   if (!chatId || !SAFE_CHAT_ID_RE.test(chatId)) {
     throw new Error('Invalid or missing chat_id')
@@ -191,7 +195,7 @@ async function sendTelegramPhoto(args) {
   if (!token) {
     throw new Error('TELEGRAM_BOT_TOKEN not configured on host')
   }
-  if ((scoped || allowFrom.size > 0) && !allowFrom.has(chatId)) {
+  if (!allowFrom.has(chatId)) {
     throw new Error(`chat_id ${chatId} is not in allowFrom`)
   }
   if (!photoPath) {
@@ -201,18 +205,31 @@ async function sendTelegramPhoto(args) {
   if (!isRegularFile(absPath)) {
     throw new Error(`Photo file not found: ${absPath}`)
   }
-  const size = statSync(absPath).size
-  if (size <= 0 || size > 10 * 1024 * 1024) {
-    throw new Error(`Photo size out of Telegram limits (1B..10MB): ${size} bytes`)
+  const maxBytes = 10 * 1024 * 1024
+  const fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  let buf
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) {
+      throw new Error('Photo size out of Telegram limits (1B..10MB)')
+    }
+    buf = Buffer.allocUnsafe(stat.size)
+    let offset = 0
+    while (offset < buf.length) {
+      const count = readSync(fd, buf, offset, buf.length - offset, null)
+      if (!count) throw new Error('Photo changed while reading')
+      offset += count
+    }
+  } finally {
+    closeSync(fd)
   }
-
-  const ext = extname(absPath).toLowerCase()
-  const mime = MIME_BY_EXT[ext] || 'image/png'
-  const buf = readFileSync(absPath)
+  const mime = telegramImageMimeType(buf)
   const form = new FormData()
   form.append('chat_id', chatId)
   form.append('photo', new Blob([buf], { type: mime }), basename(absPath))
   if (caption) form.append('caption', caption.slice(0, 1024))
+  const threadId = Number(args?.message_thread_id)
+  if (Number.isSafeInteger(threadId) && threadId > 0) form.append('message_thread_id', String(threadId))
   if (Number.isInteger(replyTo) && replyTo > 0) {
     form.append('reply_to_message_id', String(replyTo))
   }
@@ -220,6 +237,7 @@ async function sendTelegramPhoto(args) {
   const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
     method: 'POST',
     body: form,
+    signal: AbortSignal.timeout(15_000),
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok || !data?.ok) {
@@ -243,7 +261,8 @@ const TOOLS = [
           type: 'string',
           description: 'Reply message text.',
         },
-        reply_to_message_id: {
+        message_thread_id: { type: 'integer', description: 'Topic ID from a Telegram channel message, when present.' },
+      reply_to_message_id: {
           type: 'string',
           description: 'Optional Telegram message_id to thread as a reply.',
         },
@@ -269,7 +288,8 @@ const TOOLS = [
           type: 'string',
           description: 'Optional photo caption (max 1024 chars).',
         },
-        reply_to_message_id: {
+        message_thread_id: { type: 'integer', description: 'Topic ID from a Telegram channel message, when present.' },
+      reply_to_message_id: {
           type: 'string',
           description: 'Optional Telegram message_id to thread as a reply.',
         },
@@ -305,43 +325,109 @@ const TOOLS = [
   },
 ]
 
-async function callTool({ params }) {
-  try {
-    const name = params?.name
-    if (name === 'telegram_list_images' || name === 'telegram_read_image') {
-      const args = params?.arguments ?? {}
-      const chatId = String(args.chat_id ?? '').trim()
-      const { token, allowFrom, groupChats } = resolveTelegramCredentials()
-      if (!token || (!allowFrom.has(chatId) && !groupChats.has(chatId))) {
-        throw new Error('Telegram image chat is not authorized')
-      }
-      const content = name === 'telegram_read_image'
-        ? await readTelegramImage(DEFAULT_PROJECT_ROOT, token, chatId, args.image_id)
-        : {
-          type: 'text',
-          text: JSON.stringify(await listTelegramImages(DEFAULT_PROJECT_ROOT, token, chatId, {
-            albumId: args.album_id, after: args.after, limit: args.limit,
-          })),
-        }
-      return { content: [content] }
-    }
-    if (name === 'telegram_reply') {
-      const resultText = await sendTelegramReply(params?.arguments || {})
-      return { content: [{ type: 'text', text: resultText }] }
-    }
-    if (name === 'telegram_send_photo') {
-      const resultText = await sendTelegramPhoto(params?.arguments || {})
-      return { content: [{ type: 'text', text: resultText }] }
-    }
-  } catch (err) {
-    return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] }
-  }
-  throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${params.name}`)
+function writeRpc(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n')
 }
 
-serveStdio(() => {
-  const server = new Server({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { tools: {} } })
-  server.setRequestHandler('tools/list', async () => ({ tools: TOOLS }))
-  server.setRequestHandler('tools/call', callTool)
-  return server
+async function handleRequest(msg) {
+  const { id, method, params } = msg
+  if (method === 'notifications/initialized' || id === undefined) return
+
+  try {
+    if (method === 'initialize') {
+      writeRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: params?.protocolVersion || '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+        },
+      })
+      return
+    }
+    if (method === 'ping') {
+      writeRpc({ jsonrpc: '2.0', id, result: {} })
+      return
+    }
+    if (method === 'tools/list') {
+      writeRpc({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
+      return
+    }
+    if (method === 'tools/call') {
+      const name = params?.name
+      if (name === 'telegram_list_images' || name === 'telegram_read_image') {
+        const args = params?.arguments ?? {}
+        const chatId = String(args.chat_id ?? '').trim()
+        const { token, allowFrom } = resolveTelegramCredentials()
+        if (!token || !allowFrom.has(chatId)) {
+          throw new Error('Telegram image chat is not authorized')
+        }
+        const content = name === 'telegram_read_image'
+          ? await readTelegramImage(DEFAULT_PROJECT_ROOT, token, chatId, args.image_id)
+          : {
+            type: 'text',
+            text: JSON.stringify(await listTelegramImages(DEFAULT_PROJECT_ROOT, token, chatId, {
+              albumId: args.album_id, after: args.after, limit: args.limit,
+            })),
+          }
+        writeRpc({ jsonrpc: '2.0', id, result: { content: [content] } })
+        return
+      }
+      if (name === 'telegram_reply') {
+        const resultText = await sendTelegramReply(params?.arguments || {})
+        writeRpc({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: resultText }] },
+        })
+        return
+      }
+      if (name === 'telegram_send_photo') {
+        const resultText = await sendTelegramPhoto(params?.arguments || {})
+        writeRpc({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: resultText }] },
+        })
+        return
+      }
+      writeRpc({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Unknown tool: ${String(name)}` },
+      })
+      return
+    }
+    writeRpc({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${String(method)}` },
+    })
+  } catch (err) {
+    writeRpc({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+      },
+    })
+  }
+}
+
+let buffer = ''
+process.stdin.setEncoding('utf-8')
+process.stdin.on('data', (chunk) => {
+  buffer += chunk
+  let nl
+  while ((nl = buffer.indexOf('\n')) !== -1) {
+    const line = buffer.slice(0, nl).trim()
+    buffer = buffer.slice(nl + 1)
+    if (!line) continue
+    try {
+      const parsed = JSON.parse(line)
+      void handleRequest(parsed)
+    } catch { /* ignore malformed lines */ }
+  }
 })

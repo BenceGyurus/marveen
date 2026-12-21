@@ -66,9 +66,11 @@ describe('the Agents page toasts come from the language files', () => {
   })
 
   it('an error is shown as "<common.error>: <message>" at all five places', () => {
-    for (const src of [WIZARD_NEXT, WIZARD_CREATE, RESTART_MAIN, START, STOP]) {
-      expect(src).toContain("showToast(`${t('common.error')}: ${err.message}`)")
+    for (const src of [WIZARD_CREATE, RESTART_MAIN, START, STOP]) {
+      expect(src).toContain("showToast(`${t('common.error')}: ${err.message}`, 'error')")
     }
+    // CODEXOPENNOLOGIN1214: the wizard's one exception is a page sentence that is shown as it is (plainToast)
+    expect(WIZARD_NEXT).toContain("showToast(err.plainToast ? err.message : `${t('common.error')}: ${err.message}`, 'error')")
   })
 
   it.each([
@@ -90,10 +92,10 @@ describe('the Agents page toasts come from the language files', () => {
       const toasts: string[] = []
       const field = { value: '' }
       const handler = new Function(
-        'wizardCreatedName', 'agentName', 'document', 'fetch', 't', 'showToast', 'closeModal', 'agentWizardOverlay',
+        'wizardCreatedName', 'wizardTextsLoaded', 'agentName', 'document', 'fetch', 't', 'showToast', 'closeModal', 'agentWizardOverlay',
         'loadAgents', 'openAgentDetail', 'switchAgentTab', `return ${WIZARD_CREATE}`,
       )(
-        'anna', field, { getElementById: (id: string) => (id === 'wizardCreateBtn' ? btn() : field) },
+        'anna', true, field, { getElementById: (id: string) => (id === 'wizardCreateBtn' ? btn() : field) },
         async () => ({ ok: res.ok, json: async () => res.data }),
         makeT(lang), (m: string) => { toasts.push(m) }, () => {}, {}, async () => {}, async () => {}, () => {},
       ) as () => Promise<void>
@@ -107,9 +109,142 @@ describe('the Agents page toasts come from the language files', () => {
     })
 
     it('a failure without a server error falls back to "unknown" in the dashboard language', async () => {
-      expect(await create('hu', { ok: false, data: {} })).toEqual(['Hiba: Ismeretlen'])
-      expect(await create('en', { ok: false, data: {} })).toEqual(['Error: Unknown'])
-      expect(await create('en', { ok: false, data: { error: 'Name taken' } })).toEqual(['Error: Name taken'])
+      // HOSTINGERAUTOSTART1208: a failed save of the texts also says the agent was not started.
+      expect(await create('hu', { ok: false, data: {} })).toEqual(['Hiba: A szövegek mentése nem sikerült (Ismeretlen), ezért az ügynököt nem indítottam el.'])
+      expect(await create('en', { ok: false, data: {} })).toEqual(['Error: The texts could not be saved (Unknown), so the agent was not started.'])
+      expect(await create('en', { ok: false, data: { error: 'Name taken' } })).toEqual(['Error: The texts could not be saved (Name taken), so the agent was not started.'])
+    })
+  })
+
+  // #2845: Back from step 3 then Next sent a second POST /api/agents (409, or a second agent after a rename), and any
+  // error after a successful create threw the operator back to step 1.
+  describe('the wizard Next after the agent exists', () => {
+    function wizard(fetchImpl: (url: string, init?: { method?: string; body?: string }) => Promise<unknown>) {
+      const els: Record<string, { value: string; textContent: string; focus(): void }> = {}
+      const el = (id: string) => (els[id] ??= { value: id === 'agentProfile' ? 'default' : '', textContent: '', focus() {} })
+      const toasts: string[] = []
+      const posts: string[] = []
+      const f = async (url: string, init?: { method?: string; body?: string }) => {
+        if (init?.method === 'POST' && url === '/api/agents') posts.push(JSON.parse(init.body!).name)
+        return fetchImpl(url, init)
+      }
+      const w = new Function(
+        'agentName', 'agentDesc', 'agentModel', 'document', 'fetch', 't', 'showToast', 'updateWizardUI',
+        'renderWizardPendingBanner', 'setTimeout', 'FormData', 'selectedAvatarFile', 'selectedAvatar',
+        `let wizardStep = 1, wizardCreatedName = '', wizardTextsLoaded = false, wizardPersonalityPending = null, generatedClaudeMd = '', generatedSoulMd = ''
+        return { next: ${WIZARD_NEXT}, back() { wizardStep = 1 }, state: () => ({ wizardStep, wizardCreatedName }) }`,
+      )(
+        el('agentName'), el('agentDesc'), { value: 'inherit' }, { getElementById: el }, f, makeT('en'),
+        (m: string) => { toasts.push(m) }, () => {}, () => {}, (fn: () => void) => fn(), class {}, null, null,
+      ) as { next(): Promise<void>; back(): void; state(): { wizardStep: number; wizardCreatedName: string } }
+      el('agentName').value = 'anna'
+      el('agentDesc').value = 'does things'
+      return { w, el, toasts, posts }
+    }
+    const created = async (url: string) => (url === '/api/agents'
+      ? { ok: true, json: async () => ({ name: 'anna' }) }
+      : { ok: true, json: async () => ({ claudeMd: '# a', soulMd: 's' }) })
+
+    it('Back then Next goes to step 3 without a second POST, also after a rename', async () => {
+      const { w, el, toasts, posts } = wizard(created)
+      await w.next()
+      expect(w.state()).toEqual({ wizardStep: 3, wizardCreatedName: 'anna' })
+      w.back()
+      el('agentName').value = 'bella'
+      await w.next()
+      expect(posts).toEqual(['anna'])
+      expect(w.state()).toEqual({ wizardStep: 3, wizardCreatedName: 'anna' })
+      expect(toasts.at(-1)).toBe('The agent already exists (anna). Changes on the first step are not applied; you continue with the existing agent.')
+    })
+
+    it('a failed POST goes back to step 1; an error after the create does not', async () => {
+      const failed = wizard(async () => ({ ok: false, json: async () => ({ error: 'boom' }) }))
+      await failed.w.next()
+      expect(failed.w.state()).toEqual({ wizardStep: 1, wizardCreatedName: '' })
+      expect(failed.toasts).toEqual(['Error: boom'])
+
+      const later = wizard(async (url) => { if (url === '/api/agents') return created(url); throw new Error('net') })
+      await later.w.next()
+      expect(later.w.state()).toEqual({ wizardStep: 3, wizardCreatedName: 'anna' })
+      expect(later.toasts).toEqual(['Error: net'])
+      expect(later.posts).toEqual(['anna'])
+    })
+
+    // CODEXOPENNOLOGIN1214: a Codex agent's Open refused for want of the owner's session (403 owner_session_required
+    // naming codexSandbox) says Marveen's sentence in the page's language, with no "Error:" in front; the wizard goes
+    // back to step 1 with its fields as typed. Any other refusal keeps the server's text.
+    const REFUSAL_SRC = (() => {
+      const i = APP.indexOf('function codexOpenRefusal(')
+      return i < 0 ? '' : APP.slice(i, APP.indexOf('\n}\n', i) + 2)
+    })()
+    function codexWizard(lang: 'hu' | 'en', sandbox: string, answer: { status: number; body: Record<string, unknown> }) {
+      const els: Record<string, { value: string; textContent: string; focus(): void }> = {}
+      const el = (id: string) => (els[id] ??= { value: id === 'agentProfile' ? 'default' : id === 'agentEngine' ? 'codex' : '', textContent: '', focus() {} })
+      const toasts: string[] = []
+      const bodies: Array<Record<string, unknown>> = []
+      const t = makeT(lang)
+      const codexOpenRefusal = new Function('t', `return ${REFUSAL_SRC}`)(t)
+      const w = new Function(
+        'agentName', 'agentDesc', 'agentModel', 'document', 'fetch', 't', 'showToast', 'updateWizardUI',
+        'renderWizardPendingBanner', 'setTimeout', 'FormData', 'selectedAvatarFile', 'selectedAvatar',
+        'readCodexLaunchInputs', 'codexSandboxPicked', 'codexOpenRefusal',
+        `let wizardStep = 1, wizardCreatedName = '', wizardTextsLoaded = false, wizardPersonalityPending = null, generatedClaudeMd = '', generatedSoulMd = ''
+        return { next: ${WIZARD_NEXT}, state: () => ({ wizardStep, wizardCreatedName }) }`,
+      )(
+        el('agentName'), el('agentDesc'), { value: 'inherit' }, { getElementById: el },
+        async (_url: string, init?: { body?: string }) => { bodies.push(JSON.parse(init!.body!)); return { ok: false, status: answer.status, json: async () => answer.body } },
+        t, (m: string) => { toasts.push(m) }, () => {}, () => {}, (fn: () => void) => fn(), class {}, null, null,
+        () => ({}), () => sandbox, codexOpenRefusal,
+      ) as { next(): Promise<void>; state(): { wizardStep: number; wizardCreatedName: string } }
+      el('agentName').value = 'anna'
+      el('agentDesc').value = 'does things'
+      return { w, el, toasts, bodies }
+    }
+    const openRefusal = { code: 'owner_session_required', fields: ['codexSandbox'], error: "codexSandbox 'full-access' needs the dashboard login (an owner session)." }
+
+    it.each([
+      ['hu', 'A Nyitott módhoz dashboard-belépés kell. Válaszd a Zártat, vagy előbb lépj be.'],
+      ['en', 'Open mode needs a dashboard login. Choose Closed, or sign in first.'],
+    ] as const)('a Codex Open refused for want of the login says Marveen\'s sentence (%s), and the fields stay', async (lang, want) => {
+      const { w, el, toasts, bodies } = codexWizard(lang, 'full-access', { status: 403, body: openRefusal })
+      await w.next()
+      expect(bodies.map((b) => b.codexSandbox)).toEqual(['full-access'])
+      expect(toasts).toEqual([want])
+      expect(w.state()).toEqual({ wizardStep: 1, wizardCreatedName: '' })
+      expect(el('agentName').value).toBe('anna')
+      expect(el('agentDesc').value).toBe('does things')
+    })
+
+    it('a Codex create refused otherwise keeps "<common.error>: <server text>"', async () => {
+      const other = codexWizard('en', 'relay', { status: 403, body: { code: 'owner_session_required', error: 'Creating an agent needs the dashboard login (an owner session).' } })
+      await other.w.next()
+      expect(other.toasts).toEqual(['Error: Creating an agent needs the dashboard login (an owner session).'])
+      const noField = codexWizard('en', 'full-access', { status: 403, body: { ...openRefusal, fields: ['description'] } })
+      await noField.w.next()
+      expect(noField.toasts).toEqual([`Error: ${openRefusal.error}`])
+    })
+
+    it('Create leaves out a text that never loaded and is still empty, so the generated file stays', async () => {
+      const bodies: string[] = []
+      const field = { value: '' }
+      const run = (loaded: boolean) => (new Function(
+        'wizardCreatedName', 'wizardTextsLoaded', 'agentName', 'document', 'fetch', 't', 'showToast', 'closeModal', 'agentWizardOverlay',
+        'loadAgents', 'openAgentDetail', 'switchAgentTab', `return ${WIZARD_CREATE}`,
+      )(
+        'anna', loaded, field, { getElementById: (id: string) => (id === 'wizardCreateBtn' ? btn() : id === 'wizardSoulMd' ? { value: 'typed' } : field) },
+        // Only the texts' PUT carries a body (the start after it is a bare POST, HOSTINGERAUTOSTART1208).
+        async (_u: string, init: { method: string; body: string }) => { if (init.method === 'PUT') bodies.push(init.body); return { ok: true, json: async () => ({}) } },
+        makeT('en'), () => {}, () => {}, {}, async () => {}, async () => {}, () => {},
+      ) as () => Promise<void>)()
+      await run(false)
+      await run(true)
+      expect(bodies).toEqual([JSON.stringify({ soulMd: 'typed' }), JSON.stringify({ claudeMd: '', soulMd: 'typed' })])
+    })
+
+    it('the new toast is in both language files', () => {
+      expect(makeT('hu')('agents.wizard.already_created', { name: 'anna' })).toContain('anna')
+      expect(I18N.hu['agents.wizard.already_created']).toBeTruthy()
+      expect(I18N.en['agents.wizard.already_created']).toBeTruthy()
     })
   })
 

@@ -39,6 +39,10 @@ function imageExtension(bytes) {
   throw new Error('Unsupported Telegram image format')
 }
 
+export function telegramImageMimeType(bytes) {
+  return MIME_TYPES[imageExtension(bytes)]
+}
+
 async function fetchImage(token, fileId) {
   const signal = AbortSignal.timeout(15_000)
   const info = await fetch(`${API_BASE}/bot${token}/getFile`, {
@@ -133,7 +137,7 @@ export async function readTelegramImage(root, token, chatId, id) {
     const stat = await file.stat()
     if (!isFresh(stat)) throw new Error('Image unavailable or expired')
     const bytes = await file.readFile()
-    return { type: 'image', mimeType: MIME_TYPES[imageExtension(bytes)], data: bytes.toString('base64') }
+    return { type: 'image', mimeType: telegramImageMimeType(bytes), data: bytes.toString('base64') }
   } finally {
     await file.close()
   }

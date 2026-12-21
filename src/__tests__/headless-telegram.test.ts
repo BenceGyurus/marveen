@@ -250,6 +250,9 @@ describe('headless Telegram replies', () => {
     }
     configure(stateDir, '100:test-one', ['42'])
     expect(call(stateDir, { chat_id: '42', photo_path: samplePng, caption: 'ok' }).content[0].text).toContain('message_id: 99')
+    const disguised = join(root, 'disguised.png')
+    writeFileSync(disguised, 'this is a private text fixture')
+    expect(call(stateDir, { chat_id: '42', photo_path: disguised })).toMatchObject({ isError: true })
     expect(call(stateDir, { chat_id: '999', photo_path: samplePng })).toMatchObject({
       isError: true,
       content: [{ text: expect.stringContaining('not in allowFrom') }],

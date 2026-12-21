@@ -13,6 +13,19 @@ NC='\033[0m'
 INSTALL_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$INSTALL_DIR"
 
+# The updater hop (scripts/lib/updater-hop.sh). MARVEEN_UPDATER_HOP marks this update.sh as one that knows the hop,
+# so scripts/lib/seed-lang.sh leaves it alone. A hop into this script brings the commit the update started from and
+# whether the previous update.sh auto-stashed; they are taken over here and unset, so nothing below inherits them.
+MARVEEN_UPDATER_HOP=1
+UPDATE_HOPPED_FROM="${MARVEEN_UPDATE_HOP_FROM:-}"
+UPDATE_HOP_STASHED="${MARVEEN_UPDATE_HOP_STASHED:-0}"
+# A hop keeps the process (exec), so its pid matches; a stray variable in a manual shell does not, and is ignored.
+if [ -n "$UPDATE_HOPPED_FROM" ] && [ "${MARVEEN_UPDATE_HOP_PID:-}" != "$$" ]; then
+  echo "update.sh: MARVEEN_UPDATE_HOP_FROM is set, but this run did not come in by a hop; it is ignored." >&2
+  UPDATE_HOPPED_FROM=""; UPDATE_HOP_STASHED=0
+fi
+unset MARVEEN_UPDATE_HOP_FROM MARVEEN_UPDATE_HOP_STASHED MARVEEN_UPDATE_HOP_PID
+
 # HOSTINGERDOCKER1107: in the container the image owns the code (docker/code-sync.py) and the claude CLI version; a
 # git pull here would be overwritten by the next start, or fail on a tree with no .git. Update with a new image.
 if [ -f "$INSTALL_DIR/.env" ] && grep -qx 'MARVEEN_DEPLOYMENT=docker' "$INSTALL_DIR/.env"; then
@@ -48,15 +61,46 @@ rebase_json() {
     "$(_json_escape "${REBASE_NEW:-}")" "$(_json_escape "${REBASE_BACKUP:-}")" "$(_json_escape "${REBASE_OUTCOME:-}")" \
     "$(_json_escape "${REBASE_WHY:-}")" "$([ "${RESULT_STATUS:-}" = "rolled-back" ] && echo true || echo false)"
 }
+# A run that came in by the updater hop and stops with an error before the finalizer took over. While the dist on disk
+# is still the one of the commit the update started from (the build marker says so), the tree goes back to that commit
+# and the auto-stash (taken by the previous update.sh) is put back: the install stays on the version that worked, tree
+# and dist together. Once the NEW version is built (a failure between the build and the finalizer), the tree stays on
+# it with its dist (a tree reset alone would pair the old sources with the new dist), and the marker is dropped so
+# the next update restarts onto it. The failure
+# paths that already reset to OLD_VERSION_FULL (it IS that commit after a hop) and popped the stash leave nothing to do.
+updater_hop_failed_restore() {
+  local head built stashed="${STASHED_AUTO:-$UPDATE_HOP_STASHED}"
+  head="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
+  built="$(cat "$INSTALL_DIR/dist/.built-commit" 2>/dev/null || true)"
+  if [ -n "$built" ] && [ "$built" != "$UPDATE_HOPPED_FROM" ] && [ "$built" = "$head" ]; then
+    # The services still run the previous version. Without the marker the next update takes the stale-dist branch:
+    # it rebuilds and restarts through the finalizer, instead of reporting "already up to date" over a restart that
+    # never happened.
+    rm -f "$INSTALL_DIR/dist/.built-commit" 2>/dev/null || true
+    RESULT_MSG="${RESULT_MSG:+$RESULT_MSG }A frissites a letoltott update.sh-ban, az uj verzio leforditasa utan allt meg; a fa es a dist az uj verzion maradt (${head:0:8}), a szolgaltatasok nem indultak ujra. A kovetkezo frissites ujraforditja es ujrainditja."
+  else
+    if [ "$head" != "$UPDATE_HOPPED_FROM" ]; then git -C "$INSTALL_DIR" reset -q --hard "$UPDATE_HOPPED_FROM" 2>/dev/null || true; fi
+    RESULT_MSG="${RESULT_MSG:+$RESULT_MSG }A frissites a letoltott update.sh-ban allt meg; a fa visszaallt a kiindulo verziora (${UPDATE_HOPPED_FROM:0:8})."
+  fi
+  if [ "$stashed" = "1" ]; then
+    if declare -F pop_auto_stash >/dev/null; then pop_auto_stash || true; else git -C "$INSTALL_DIR" stash pop -q 2>/dev/null || true; fi
+    STASHED_AUTO="0"  # quoted: tests slice update.sh from the first bare "STASHED_AUTO=0" line (the stash block below)
+  fi
+  [ "${RESULT_PHASE:-init}" = "init" ] && RESULT_PHASE="updater-hop"
+  return 0
+}
 write_result() {
   local code="${1:-$?}" rj
   [ "$FINALIZE_LAUNCHED" = "1" ] && return 0
+  if [ -n "${UPDATE_HOPPED_FROM:-}" ] && [ "$code" != "0" ]; then updater_hop_failed_restore; fi
   mkdir -p "$INSTALL_DIR/store" 2>/dev/null || true
   rj="$(rebase_json)"
+  # Written to a temp file and renamed: a reader (the status endpoint) never sees a half-written row.
   printf '{"status":%s,"phase":%s,"code":%s,"old":%s,"new":%s,"message":%s,"ts":%s%s}\n' \
     "$(_json_escape "$RESULT_STATUS")" "$(_json_escape "$RESULT_PHASE")" "$code" \
     "$(_json_escape "${OLD_VERSION:-unknown}")" "$(_json_escape "${NEW_VERSION:-unknown}")" \
-    "$(_json_escape "$RESULT_MSG")" "$(date +%s)" "${rj:+,\"rebase\":$rj}" > "$RESULT_FILE" 2>/dev/null || true
+    "$(_json_escape "$RESULT_MSG")" "$(date +%s)" "${rj:+,\"rebase\":$rj}" > "$RESULT_FILE.$$.tmp" 2>/dev/null \
+    && mv -f "$RESULT_FILE.$$.tmp" "$RESULT_FILE" 2>/dev/null || { rm -f "$RESULT_FILE.$$.tmp" 2>/dev/null; true; }
 }
 
 retry() {
@@ -80,6 +124,24 @@ native_module_loads() {
   node -e "new (require('better-sqlite3'))(':memory:').close()" >/dev/null 2>&1
 }
 
+# ISSUE3103 (#3103): every `npm ci` here runs with --ignore-scripts. better-sqlite3 has a binding.gyp, so npm
+# (10.9.8, measured) runs a default `node-gyp rebuild` for it even though its package.json says gypfile:false and
+# it ships the Node-API prebuild it loads (prebuilds/<platform>-<arch>.node). On a host without make/g++ that build
+# failed every npm ci, the update and its rollback alike, and left node_modules empty. The one install script the
+# tree needs is esbuild's postinstall, so it runs on its own; native_module_loads stays the gate for better-sqlite3.
+npm_ci_deps() {
+  npm ci --ignore-scripts --silent --include=dev || return $?
+  npm rebuild esbuild --silent
+}
+
+health_ok() {
+  local port="${WEB_PORT:-3420}" i=0
+  while [ "$i" -lt 20 ]; do
+    if curl -fsS -m 3 -o /dev/null "http://127.0.0.1:${port}/" 2>/dev/null; then return 0; fi
+    sleep 1; i=$(( i + 1 ))
+  done
+  return 1
+}
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -245,7 +307,9 @@ trap 'rc=$?; write_result "$rc"; rm -f "$UPDATE_PIDFILE" "$UPDATE_PIDFILE_TMP"' 
 # the store/ directory bounded while preserving one prior run.
 UPDATE_LOG="$INSTALL_DIR/store/update.log"
 mkdir -p "$(dirname "$UPDATE_LOG")"
-if [ -f "$UPDATE_LOG" ]; then
+# After an updater hop the log is already open: stdout goes to the previous update.sh's tee, which is still running.
+# A second rotation or tee would move the file under it or write every line twice.
+if [ -f "$UPDATE_LOG" ] && [ -z "$UPDATE_HOPPED_FROM" ]; then
   LOG_SIZE=$(wc -c <"$UPDATE_LOG" 2>/dev/null | tr -d ' ')
   if [ -n "$LOG_SIZE" ] && [ "$LOG_SIZE" -gt 1048576 ]; then
     mv "$UPDATE_LOG" "$UPDATE_LOG.1" 2>/dev/null || true
@@ -263,7 +327,9 @@ fi
 # Redirect stdout+stderr through tee. When this shell exits, the
 # write-end of the pipe closes, tee reads EOF, flushes its buffer,
 # and exits -- so no explicit wait is needed.
-exec > >(tee -a "$UPDATE_LOG") 2>&1
+if [ -z "$UPDATE_HOPPED_FROM" ]; then
+  exec > >(tee -a "$UPDATE_LOG") 2>&1
+fi
 
 echo ""
 if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
@@ -393,6 +459,11 @@ fi
 # was wrong twice: nothing was dropped, and the conflict markers were left in
 # the working tree (ANETTUPDATESTASH1102).
 STASHED_AUTO=0
+# After an updater hop the previous update.sh already stashed (before its pull): this run owns that stash and pops it at
+# the restore points below. Only a stash this updater made is claimed.
+if [ "$UPDATE_HOP_STASHED" = "1" ] && git stash list -1 --format=%gs 2>/dev/null | grep -q 'marveen-update-auto-stash'; then
+  STASHED_AUTO=1
+fi
 # INSTALLDIRTYTREE1103: first undo the drift the INSTALL itself left in tracked
 # files (the reformatted .claude/settings.json, the Bridge's headless installer,
 # the npm lock line). Only provably generated changes are restored; anything a
@@ -408,7 +479,15 @@ DIRTY=$(git status --porcelain --untracked-files=no | grep -vE ' HEARTBEAT\.md$'
 if [ -n "$DIRTY" ]; then
   if [ "${AUTO_STASH:-0}" = "1" ]; then
     echo -e "  Lokalis valtozasok stash-elve (auto-stash)..."
-    if ! git stash push -u -m "marveen-update-auto-stash $(date +%Y%m%d-%H%M%S)"; then
+    # Tracked changes only, no -u (#2835). With -u every untracked file went
+    # into the stash as a blob, and after the pop those blobs stayed behind as
+    # unreachable objects: an install with a large untracked folder (e.g. a
+    # local model or a dataset) grew .git/objects by its full size on every
+    # stash update. The guard above never looks at untracked files, and a
+    # fast-forward leaves them where they are. The one case they matter, an
+    # upstream commit adding a tracked file at the same path, stops the pull
+    # loudly below, with the local file untouched.
+    if ! git stash push -m "marveen-update-auto-stash $(date +%Y%m%d-%H%M%S)"; then
       if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
         echo -e "${RED}ERROR:${NC} Auto-stash failed. Check: git status"
       else
@@ -449,7 +528,9 @@ fi
 # 2.50.1): the TRACKED edits come back, the untracked ones do not, and the
 # stash is kept. So the outcome never says "nothing came back"; it lists, per
 # path, what is in the working tree now and what is only in the stash
-# (stash_restore_report).
+# (stash_restore_report). Since #2835 the auto-stash holds tracked files only,
+# so this refusal no longer comes from our own stash; the untracked branch of
+# the report stays as a guard.
 STASH_POP_FAILED=0
 STASH_CONFLICT_PATHS=""
 UPDATE_WARN=""
@@ -541,6 +622,31 @@ restore_stash_before_exit() {
   fi
 }
 
+# A failed build names the untracked .ts/.tsx files under src/ that the build compiles
+# (tests excluded, as tsconfig.build.json excludes them). The update does not
+# carry them, yet tsc reads them; one that imports a local change the auto-stash
+# set aside breaks the build on every version, and the rollback alone does not
+# say why. Prints nothing when there are none; at most five names plus the count.
+# tsc reads .tsx and gitignored files too, so both are listed. quotePath=false keeps
+# an accented name readable; git still C-quotes a control character, and the sed
+# drops any that would remain, so a name never puts a raw byte in the log.
+untracked_src_ts_note() {
+  local list n shown spec
+  spec=(-- 'src/*.ts' 'src/*.tsx' ':(exclude)src/__tests__/*' ':(exclude)src/*.test.ts')
+  list="$( { git -c core.quotePath=false ls-files --others --exclude-standard "${spec[@]}"
+             git -c core.quotePath=false ls-files --others --ignored --exclude-standard "${spec[@]}"; } 2>/dev/null \
+    | LC_ALL=C sed 's/[[:cntrl:]]//g' | LC_ALL=C sort -u)"
+  [ -n "$list" ] || return 0
+  n="$(printf '%s\n' "$list" | grep -c .)"
+  shown="$(printf '%s\n' "$list" | head -n 5 | paste -sd, - | sed 's/,/, /g')"
+  [ "$n" -gt 5 ] && shown="${shown}, ..."
+  if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
+    printf ' %s untracked .ts/.tsx file(s) under src/ are compiled by the build but are not part of the update: %s. If the build failed on one of them, move them out of the Marveen folder, run the update again, then put them back.' "$n" "$shown"
+  else
+    printf ' A src/ alatt %s nem követett .ts/.tsx fájl van, amelyet a build lefordít, de a frissítés nem hoz: %s. Ha a build ezek egyikén bukott el, tedd át őket a Marveen mappáján kívülre, futtasd újra a frissítést, utána tedd vissza őket.' "$n" "$shown"
+  fi
+}
+
 # ANETTUPDATESTASH1102 (b): the tracked .claude/settings.json carries the
 # project-scope hooks. If it is not valid JSON when the services restart,
 # Claude Code ignores it and the hooks stop with no error anywhere. Gate:
@@ -608,7 +714,7 @@ npm_ci_failed() {
   local deps_ok=0
   if [ -n "$OLD_VERSION_FULL" ]; then
     git reset --hard "$OLD_VERSION_FULL" >/dev/null 2>&1 || true
-    if npm ci --silent --include=dev 2>/dev/null; then deps_ok=1; fi
+    if npm_ci_deps 2>/dev/null; then deps_ok=1; fi
     # #950: rebuild only when the installed prebuild does not load -- a failing source build
     # deletes the working binary, which is what this rollback is trying to restore.
     native_module_loads || npm rebuild better-sqlite3 --silent 2>/dev/null || true
@@ -631,8 +737,8 @@ npm_ci_failed() {
     RESULT_MSG="A frissítés közben ${cause}; a rendszer visszaállt a korábbi verzióra (${OLD_VERSION}). A visszaállítás függőség-telepítése is elbukott, de a meglévő függőségek épek (npm ls rendben, a natív modul betölt), a korábbi verzió fut. A frissítés nem ment ki."
   else
     RESULT_STATUS="failed"
-    RESULT_MSG="A frissítés közben ${cause}, és a visszaállítás függőség-telepítése sem sikerült: a kód a korábbi verzión (${OLD_VERSION}) áll, de a node_modules hiányos lehet. Kézi beavatkozás kell: npm ci --include=dev, majd npm run build."
-    echo -e "${RED}HIBA:${NC} a visszaallitas npm ci-je is elbukott; a node_modules hianyos lehet. Kezi beavatkozas kell: npm ci --include=dev && npm run build"
+    RESULT_MSG="A frissítés közben ${cause}, és a visszaállítás függőség-telepítése sem sikerült: a kód a korábbi verzión (${OLD_VERSION}) áll, de a node_modules hiányos lehet. Kézi beavatkozás kell: npm ci --ignore-scripts --include=dev, npm rebuild esbuild, majd npm run build."
+    echo -e "${RED}HIBA:${NC} a visszaallitas npm ci-je is elbukott; a node_modules hianyos lehet. Kezi beavatkozas kell: npm ci --ignore-scripts --include=dev && npm rebuild esbuild && npm run build"
   fi
   restore_stash_before_exit
   exit 6
@@ -644,6 +750,18 @@ OLD_VERSION=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 # Full SHA snapshot for a safe rollback: ff-only means OLD is a strict ancestor
 # of NEW, so reset --hard $OLD_VERSION_FULL reverts without a force-push.
 OLD_VERSION_FULL=$(git rev-parse HEAD 2>/dev/null || echo "")
+# After an updater hop the pull already happened in the previous update.sh: this update started from the commit it
+# hands over, which is the rollback target and the base of every OLD..NEW diff below (the pull here is a no-op).
+if [ -n "$UPDATE_HOPPED_FROM" ]; then
+  if git cat-file -e "${UPDATE_HOPPED_FROM}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$UPDATE_HOPPED_FROM" HEAD 2>/dev/null; then
+    OLD_VERSION_FULL="$UPDATE_HOPPED_FROM"
+    OLD_VERSION=$(git rev-parse --short "$OLD_VERSION_FULL" 2>/dev/null || echo "unknown")
+    echo -e "  Updater hop: ez az update.sh folytatja a frissitest (kiindulas: ${OLD_VERSION})"
+  else
+    echo -e "  ${ORANGE}FIGYELEM:${NC} az atadott kiindulo commit (${UPDATE_HOPPED_FROM:0:8}) nem a HEAD ose; a frissites a mostani HEAD-rol indul."
+    UPDATE_HOPPED_FROM=""
+  fi
+fi
 
 # Divergence-detect: ff-only refuses only when the two sides have BOTH moved.
 # Being merely AHEAD is not a divergence -- it is the normal state of an install
@@ -757,7 +875,7 @@ if [ "${AHEAD:-0}" -gt 0 ] && [ "${BEHIND:-0}" -gt 0 ]; then
           echo -e "${RED}HIBA:${NC} rebase-utkozes: ${REBASE_FILES} (helyi modositas ${REBASE_COMMIT}); semmi nem valtozott."
         fi
         REBASE_ALERT="$(printf '%s' "$RESULT_MSG" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
-        bash "$INSTALL_DIR/scripts/notify.sh" "🔴 Frissítés: helyi módosítás ütközik. ${REBASE_ALERT}" >/dev/null 2>&1 || true
+        bash "$INSTALL_DIR/scripts/notify.sh" --html "🔴 Frissítés: helyi módosítás ütközik. ${REBASE_ALERT}" >/dev/null 2>&1 || true
         restore_stash_before_exit
         exit 5
         ;;
@@ -792,8 +910,28 @@ fi
 # Pull latest, NON-fatal under set -e so a diverged/network failure is reported.
 echo -e "  Letoltes (origin/${CURRENT_BRANCH})..."
 if ! retry 3 3 git pull --ff-only origin "$CURRENT_BRANCH"; then
-  RESULT_MSG="git pull --ff-only sikertelen (divergencia vagy halozati hiba). Nezd: git status; git log @{u}..HEAD"
+  # #2835: an untracked local file at a path the upstream now tracks blocks the
+  # fast-forward. git leaves the file alone; name it, so the message does not
+  # send the operator after a divergence or a network error that is not there.
+  # FETCH_HEAD is what the failed pull fetched; without it the list is empty.
+  PULL_BLOCKERS=""
+  if git rev-parse -q --verify 'FETCH_HEAD^{commit}' >/dev/null 2>&1; then
+    PULL_BLOCKERS="$(comm -12 \
+      <(git ls-files --others --exclude-standard 2>/dev/null | LC_ALL=C sort) \
+      <(git diff --name-only --diff-filter=A HEAD FETCH_HEAD 2>/dev/null | LC_ALL=C sort) \
+      | head -n 20 | paste -sd, - | sed 's/,/, /g')"
+  fi
+  if [ -n "$PULL_BLOCKERS" ]; then
+    if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
+      RESULT_MSG="git pull --ff-only failed: the update adds tracked files where local untracked files already are (${PULL_BLOCKERS}). Nothing was overwritten. Move or rename those files, then run the update again."
+    else
+      RESULT_MSG="git pull --ff-only sikertelen: a frissites kovetett fajlt hoz oda, ahol helyben egy nem kovetett fajl all (${PULL_BLOCKERS}). Semmi nem irodott felul. Mozgasd el vagy nevezd at ezeket, majd inditsd ujra a frissitest."
+    fi
+  else
+    RESULT_MSG="git pull --ff-only sikertelen (divergencia vagy halozati hiba). Nezd: git status; git log @{u}..HEAD"
+  fi
   echo -e "${RED}HIBA:${NC} git pull --ff-only sikertelen origin/${CURRENT_BRANCH}."
+  [ -n "$PULL_BLOCKERS" ] && echo -e "       Nem kovetett fajl all az uj, kovetett fajl helyen: ${PULL_BLOCKERS}"
   restore_stash_before_exit
   exit 5
 fi
@@ -802,6 +940,21 @@ NEW_VERSION=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 # again in this script (no checkout), so this is the commit any build below
 # produces and the value we compare the marker against.
 NEW_VERSION_FULL=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
+# The updater hop, from this release on (scripts/lib/updater-hop.sh): when the pull changed update.sh, the rest of
+# this update runs in the pulled one, so a fix in update.sh or in its finalizer works on the update that brings it.
+# Never twice: a run that came in by a hop does not hop again.
+if [ -z "$UPDATE_HOPPED_FROM" ] && [ "$OLD_VERSION_FULL" != "$NEW_VERSION_FULL" ] && [ -f "$INSTALL_DIR/scripts/lib/updater-hop.sh" ] \
+   && ! git diff --quiet "$OLD_VERSION_FULL" "$NEW_VERSION_FULL" -- update.sh 2>/dev/null; then
+  # shellcheck source=scripts/lib/updater-hop.sh
+  . "$INSTALL_DIR/scripts/lib/updater-hop.sh"
+  if ! marveen_updater_hop "$OLD_VERSION_FULL" "$STASHED_AUTO" "$@"; then
+    marveen_updater_hop_refuse "$OLD_VERSION_FULL"
+    restore_stash_before_exit
+    RESULT_PHASE="updater-hop"
+    RESULT_MSG="A letoltott update.sh nem ertelmezheto (bash -n); a frissites megallt, a korabbi verzio maradt."
+    exit 1
+  fi
+fi
 BUILT_COMMIT_FILE="$INSTALL_DIR/dist/.built-commit"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1469,6 +1622,32 @@ run_unit_maintenance() {
 run_unit_maintenance
 
 # ─────────────────────────────────────────────────────────────────────────────
+# AUTONOMY CONFIG MERGE (EMAILMAX3-1115) -- above the up-to-date exit, for the
+# reason UNIT MAINTENANCE gives: a merge placed only after that exit runs only on
+# an update that pulls something, and the update that pulls a new merge still
+# runs the old copy of this file. Here it runs on every update.sh run, the
+# dashboard button and the seeded auto-update task included, and it is
+# idempotent (a second run writes nothing). What it does is in the script:
+# categories the install lacks are added, and a raised ceiling (email_send
+# maxLevel 2 -> 3) is applied only while the install still holds the factory 2;
+# a level is never touched. The script runs here, on the update path: an agent
+# session may not write store/autonomy-config.json (db-write-gate).
+autonomy_config_merge() {
+  local seed="$INSTALL_DIR/seed-config/autonomy-config.json" target="$INSTALL_DIR/store/autonomy-config.json" out
+  [ -f "$seed" ] && [ -f "$target" ] && [ -f "$INSTALL_DIR/scripts/lib/autonomy-config-merge.mjs" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  out=$(node "$INSTALL_DIR/scripts/lib/autonomy-config-merge.mjs" "$seed" "$target" 2>/dev/null) || out=""
+  case "$out" in
+    "added=0 raised=-") ;;
+    added=*) echo -e "  ${GREEN}✓${NC} autonomy-config.json: ${out}" ;;
+    # Never silent: a run that printed nothing did not merge (an unreadable file, or the script did not run).
+    *) echo -e "  ${ORANGE}⚠${NC} autonomy-config.json: a seed-merge nem futott le, a fajl valtozatlan" ;;
+  esac
+  return 0
+}
+autonomy_config_merge
+
+# ─────────────────────────────────────────────────────────────────────────────
 # SEED REFRESH -- update a shipped skill/task copy ONLY while it is provably
 # untouched, and sits here (above the up-to-date exit) for the same reason the
 # unit maintenance does.
@@ -1499,6 +1678,9 @@ run_unit_maintenance
 # explicit --regen-claudemd flag, because that file is the operator's text).
 SEED_REFRESH_UPDATED=0
 SEED_REFRESH_KEPT=0
+# Kept copies whose template has a key they lack: reported by name above, and
+# counted here so the summary cannot stay silent about them.
+SEED_REFRESH_DRIFT=0
 
 # True (0) iff $1 (an installed file) is byte-identical to ANY historical version
 # of $2 (a repo-relative path), rendered by mode $3 (render_seed_stream).
@@ -1541,8 +1723,12 @@ run_seed_refresh() {
     WEB_PORT="${WEB_PORT:-$(sed -n 's/^WEB_PORT=//p' "$INSTALL_DIR/.env" | head -1 | tr -d '"')}"
   fi
   seed_refresh_groups
-  if [ "$SEED_REFRESH_UPDATED" -gt 0 ]; then
+  SEED_REFRESH_DRIFT="${SEED_REFRESH_DRIFT:-0}"
+  if [ "$SEED_REFRESH_UPDATED" -gt 0 ] || [ "$SEED_REFRESH_DRIFT" -gt 0 ]; then
     echo -e "  ${GREEN}✓${NC} Szallitott skill/feladat frissitve: ${SEED_REFRESH_UPDATED} (erintetlen masolat); megtartva: ${SEED_REFRESH_KEPT} (helyben modositott)"
+  fi
+  if [ "$SEED_REFRESH_DRIFT" -gt 0 ]; then
+    echo -e "  ${YELLOW}!${NC} ${SEED_REFRESH_DRIFT} helyben modositott feladat-config lemaradt egy uj sablon-kulcsrol (lasd fentebb). Kulcsonkent dontsd el; ne masold at egyben."
   fi
   # Scheduled-task registry: one summary line at the end, so an unattended auto-update log
   # shows every refreshed-but-unregistered task in one place.
@@ -1753,7 +1939,7 @@ if git diff "$OLD_VERSION" "$NEW_VERSION" --name-only | grep -qE "^package(-lock
   # failure next run, forever (the rollback also reverts the freshly pulled
   # update.sh, so a fix can never arrive through this path on its own).
   NPM_CI_RC=0
-  retry 3 3 npm ci --silent --include=dev || NPM_CI_RC=$?
+  retry 3 3 npm_ci_deps || NPM_CI_RC=$?
   if [ "$NPM_CI_RC" -ne 0 ]; then
     npm_ci_failed "$NPM_CI_RC"
   fi
@@ -1796,19 +1982,25 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   echo -e "  Forditas..."
   if ! retry 2 3 npm run build --silent; then
     echo -e "${RED}HIBA:${NC} build sikertelen. Visszaallitas a korabbi verziora (${OLD_VERSION})..."
+    UNTRACKED_NOTE="$(untracked_src_ts_note)"
+    [ -n "$UNTRACKED_NOTE" ] && printf ' %s\n' "$UNTRACKED_NOTE"
     if [ -n "$OLD_VERSION_FULL" ]; then
       git reset --hard "$OLD_VERSION_FULL" >/dev/null 2>&1 || true
       # Restore the dependency tree of the OLD version before rebuilding it: the
       # failed `npm ci` above may have pruned dev deps (NODE_ENV=production),
       # and without the compiler this rollback build would also fail silently,
       # leaving git=OLD + node_modules=pruned (AUTOUPDNODEENV905 finding A).
-      npm ci --silent --include=dev 2>/dev/null || true
+      npm_ci_deps 2>/dev/null || true
       native_module_loads || npm rebuild better-sqlite3 --silent 2>/dev/null || true
       npm run build --silent 2>/dev/null || true
       [ -d "$INSTALL_DIR/dist" ] && echo "$OLD_VERSION_FULL" > "$BUILT_COMMIT_FILE"
     fi
     RESULT_STATUS="rolled-back"
-    RESULT_MSG="A build elbukott; a rendszer visszaallt a korabbi mukodo verziora (${OLD_VERSION}). A frissites nem ment ki."
+    if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
+      RESULT_MSG="The build failed; the system rolled back to the previous working version (${OLD_VERSION}). The update did not go out.${UNTRACKED_NOTE}"
+    else
+      RESULT_MSG="A build elbukott; a rendszer visszaallt a korabbi mukodo verziora (${OLD_VERSION}). A frissites nem ment ki.${UNTRACKED_NOTE}"
+    fi
     restore_stash_before_exit
     exit 6
   fi
@@ -1825,7 +2017,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo -e "  ${DIM}Futo Node: $(node -v 2>/dev/null || echo '?'). A better-sqlite3 13.x Node 22 vagy ujabbat igenyel; ha ez alatt futsz, frissitsd a Node-ot es futtasd ujra a frissitest.${NC}"
     if [ -n "$OLD_VERSION_FULL" ]; then
       git reset --hard "$OLD_VERSION_FULL" >/dev/null 2>&1 || true
-      npm ci --silent --include=dev 2>/dev/null || true
+      npm_ci_deps 2>/dev/null || true
       native_module_loads || npm rebuild better-sqlite3 --silent 2>/dev/null || true
       npm run build --silent 2>/dev/null || true
       [ -d "$INSTALL_DIR/dist" ] && echo "$OLD_VERSION_FULL" > "$BUILT_COMMIT_FILE"
@@ -2093,24 +2285,9 @@ if [ -d "$SEED_CONFIG_DIR" ]; then
     if [ ! -f "$target" ]; then
       cp "$cfg" "$target"
       echo -e "  ${GREEN}✓${NC} Seed config: $cfg_name"
-    elif [ "$cfg_name" = "autonomy-config.json" ] && command -v node >/dev/null 2>&1; then
-      MERGED=$(node -e "
-        const seed = JSON.parse(require('fs').readFileSync('$cfg','utf8'));
-        const live = JSON.parse(require('fs').readFileSync('$target','utf8'));
-        const existing = new Set(live.categories.map(c => c.key));
-        let added = 0;
-        for (const c of seed.categories) {
-          if (!existing.has(c.key)) { live.categories.push(c); added++; }
-        }
-        if (added) {
-          live.updated_at = Math.floor(Date.now()/1000);
-          require('fs').writeFileSync('$target', JSON.stringify(live,null,2)+'\n');
-        }
-        console.log(added);
-      " 2>/dev/null || echo "0")
-      if [ "$MERGED" != "0" ] && [ -n "$MERGED" ]; then
-        echo -e "  ${GREEN}✓${NC} autonomy-config.json: ${MERGED} uj kategoria merge-elve"
-      fi
+    elif [ "$cfg_name" = "autonomy-config.json" ]; then
+      # The same merge as above the up-to-date exit (idempotent: there it has usually run already).
+      autonomy_config_merge
     fi
   done
 fi
@@ -2225,7 +2402,15 @@ settings_json_gate
 # XDG_RUNTIME_DIR is derived if unset (service env sometimes trims it), so the
 # systemd-run scope can be created instead of silently falling back to a direct
 # restart that self-kills and bricks the box.
-FINALIZE_SCRIPT="$INSTALL_DIR/store/update-finalize.sh"
+# Written to a temp file in the same directory and renamed into
+# place, never truncated in place. bash reads a running script from its open
+# file at an offset; an in-place rewrite (`cat >` onto the same inode) by a
+# later update.sh made a still-running finalizer read the NEW text from the OLD
+# offset (measured: 4 of 4 version pairs broke). The rename gives the new text
+# a new inode, and a running finalizer keeps reading its own. FINALIZE_SCRIPT
+# names the temp file only until the mv below.
+FINALIZE_SCRIPT_PATH="$INSTALL_DIR/store/update-finalize.sh"
+FINALIZE_SCRIPT="$FINALIZE_SCRIPT_PATH.$$.tmp"
 cat > "$FINALIZE_SCRIPT" <<'FINALIZE_EOF'
 #!/usr/bin/env bash
 # Detached update finalizer. Args:
@@ -2253,19 +2438,59 @@ cd "$INSTALL_DIR" 2>/dev/null || true
 # includes the rollback branch, git reset --hard included. The flip side: a
 # deliberate stop of a running finalizer needs SIGKILL, which leaves the last
 # stage= line as the marker.
+#
+# NO COMMAND SUBSTITUTION on the verdict path, and none in the
+# trap or the stage line. Measured (bash 5.2.15 and 5.2.21, from a file, under
+# setsid): when a trapped signal arrives while bash runs a $(...), bash 5.2
+# reports "trap: line 2: unexpected EOF while looking for matching `)'" and
+# "<this file>: line N: unexpected EOF", abandons the compound command it was
+# in, and goes on with the next top-level command. The verdict is written
+# inside `if _health; then ... _finish ...; fi`, and the next top-level command
+# is `_stage rollback`: one stray signal at write-verdict rolled a GOOD update
+# back and left no verdict (seen in the field, repeatedly). It does not
+# depend on what the trap runs: a trap without a $(...) broke the same way;
+# no $(...) on the path, or an ignored signal, did not. The signal is not
+# ignored here because an ignored signal is inherited by everything start.sh
+# starts. Keep this path free of $(...): the time comes from printf's %()T
+# (bash >= 4.2). macOS's bash 3.2 has no %()T: there `date` runs ONCE, here at
+# boot, before the restart, and the clock is that start plus $SECONDS.
 STAGE="boot"
-_stage() { STAGE="$1"; echo "[finalize] stage=$1 $(date '+%H:%M:%S')" >&2; }
+_PT=0; printf -v _now '%(%s)T' -1 2>/dev/null && _PT=1
+if [ "$_PT" = 0 ]; then
+  _T0=$(date +%s); _S0=$SECONDS; _Z=$(date +%z)
+  case "$_Z" in [+-][0-9][0-9][0-9][0-9]) _ZS=$(( (10#${_Z:1:2} * 3600 + 10#${_Z:3:2} * 60) * ${_Z:0:1}1 ));; *) _ZS=0;; esac
+fi
+_epoch() { if [ "$_PT" = 1 ]; then printf -v _now '%(%s)T' -1; else _now=$(( _T0 + SECONDS - _S0 )); fi; }
+_hms() {
+  if [ "$_PT" = 1 ]; then printf -v _now '%(%H:%M:%S)T' -1; return; fi
+  local d=$(( (_T0 + SECONDS - _S0 + _ZS) % 86400 ))
+  printf -v _now '%02d:%02d:%02d' $(( d / 3600 )) $(( d % 3600 / 60 )) $(( d % 60 ))
+}
+_stage() { STAGE="$1"; _hms; echo "[finalize] stage=$1 $_now" >&2; }
 # Same check as update.sh's native_module_loads (#950): this script runs on its own.
 native_module_loads() { node -e "new (require('better-sqlite3'))(':memory:').close()" >/dev/null 2>&1; }
-trap 'echo "[finalize] SIGNAL caught in stage=${STAGE} $(date +%H:%M:%S)" >&2' TERM HUP INT
+# Same as update.sh's npm_ci_deps (ISSUE3103): no install scripts but esbuild's, so no source build of better-sqlite3.
+npm_ci_deps() { npm ci --ignore-scripts --silent --include=dev || return $?; npm rebuild esbuild --silent; }
+trap '_hms; echo "[finalize] SIGNAL caught in stage=${STAGE} $_now" >&2' TERM HUP INT
 
-_esc() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' 2>/dev/null || printf '"%s"' "$1"; }
+# A JSON string literal of $2 into the variable named $1, in plain bash (no fork,
+# no $(...)): backslash, quote, \n, \r and \t are escaped, any other control
+# character becomes a space. Non-ASCII text stays as UTF-8, which is valid JSON.
+_escv() {
+  local s="$2"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
+  s="${s//[[:cntrl:]]/ }"
+  printf -v "$1" '"%s"' "$s"
+}
 _write() { # status phase code message
-  local rb="$REBASE"
+  local rb="$REBASE" e1 e2 eo en e4 ts
   [ -n "$rb" ] && [ "$1" = "rolled-back" ] && rb="${rb/\"rollback\":false/\"rollback\":true}"
+  _escv e1 "$1"; _escv e2 "$2"; _escv eo "$OLD_SHORT"; _escv en "$NEW_SHORT"; _escv e4 "$4"
+  _epoch; ts="$_now"
+  # Written to a temp file and renamed: a reader never sees a half-written verdict.
   printf '{"status":%s,"phase":%s,"code":%s,"old":%s,"new":%s,"message":%s,"ts":%s%s}\n' \
-    "$(_esc "$1")" "$(_esc "$2")" "$3" "$(_esc "$OLD_SHORT")" "$(_esc "$NEW_SHORT")" \
-    "$(_esc "$4")" "$(date +%s)" "${rb:+,\"rebase\":$rb}" > "$RESULT_FILE" 2>/dev/null || true
+    "$e1" "$e2" "$3" "$eo" "$en" "$e4" "$ts" "${rb:+,\"rebase\":$rb}" > "$RESULT_FILE.$$.tmp" 2>/dev/null \
+    && mv -f "$RESULT_FILE.$$.tmp" "$RESULT_FILE" 2>/dev/null || { rm -f "$RESULT_FILE.$$.tmp" 2>/dev/null; true; }
 }
 # Channel report for the unattended auto-update. Plugin-independent (Bot API via
 # notify.sh), because at 4am the Telegram plugin may be down and the finalizer
@@ -2284,8 +2509,13 @@ _notify() { # status [message]
   bash "$INSTALL_DIR/scripts/notify.sh" "$msg" >/dev/null 2>&1 || true
 }
 _finish() { _write "$1" "$2" "$3" "$4"; _notify "$1" "$4"; exit "$3"; }
+# FINHEALTHWIN1120: the old window was 20 attempts. A measured v1.51.0 start
+# listened only after 20 s, then blocked its event loop for 22.3 s, so the window
+# ran out and a good build was rolled back. The attempt bound keeps the loop
+# finite when sleep returns at once; the time bound does so when every curl
+# hangs for its full 3 s.
 _health() {
-  local host='' line i=0
+  local host='' line i=0 deadline=$(( SECONDS + 120 ))
   if [ -r "$INSTALL_DIR/.env" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       [[ "$line" =~ ^[[:space:]]*WEB_HOST[[:space:]]*=(.*)$ ]] || continue
@@ -2304,7 +2534,7 @@ _health() {
   esac
   [[ "$host" =~ ^[[:alnum:]_.:%-]+$ ]] || return 1
   [[ "$host" == *:* ]] && host="[$host]"
-  while [ "$i" -lt 20 ]; do
+  while [ "$i" -lt 120 ] && [ "$SECONDS" -lt "$deadline" ]; do
     curl -fsS --noproxy '*' -m 3 -o /dev/null "http://${host}:${PORT}/" 2>/dev/null && return 0
     sleep 1; i=$(( i + 1 ))
   done
@@ -2382,7 +2612,7 @@ if [ -n "$OLD_FULL" ]; then
   # --include=dev: same reason as the main npm ci (AUTOUPDNODEENV905) -- under
   # NODE_ENV=production a plain ci prunes the compiler and the rebuild below
   # dies silently, re-creating the pruned tree this rollback tries to escape.
-  npm ci --silent --include=dev 2>/dev/null || true
+  npm_ci_deps 2>/dev/null || true
   native_module_loads || npm rebuild better-sqlite3 --silent 2>/dev/null || true
   npm run build --silent 2>/dev/null || true
   [ -d "$INSTALL_DIR/dist" ] && echo "$OLD_FULL" > "$BUILT"
@@ -2395,9 +2625,23 @@ else
 fi
 FINALIZE_EOF
 chmod +x "$FINALIZE_SCRIPT"
+RESULT_PHASE="restart"
+if ! mv -f "$FINALIZE_SCRIPT" "$FINALIZE_SCRIPT_PATH"; then
+  rm -f "$FINALIZE_SCRIPT" 2>/dev/null || true
+  RESULT_MSG="The update finalizer could not be put in place ($FINALIZE_SCRIPT_PATH); the services were not restarted."
+  exit 1
+fi
+FINALIZE_SCRIPT="$FINALIZE_SCRIPT_PATH"
 
 echo -e "  Szolgaltatasok ujrainditasa..."
-RESULT_PHASE="restart"
+# An "in-progress" verdict BEFORE the finalizer takes over. Until
+# now the result file kept the PREVIOUS run's verdict while the finalizer ran,
+# so a finalizer that died before its _write left an old "success" in place
+# (seen in the field: unchanged through several failed runs). The status endpoint
+# reports this row as running while it is fresh, and as "unknown" once it is
+# older than any finalizer can take (src/web/update-status.ts).
+RESULT_STATUS="in-progress"; RESULT_MSG=""
+write_result 0
 # The finalizer owns the result file from here; do not let our EXIT trap write.
 FINALIZE_LAUNCHED=1
 # MARVEEN_UPDATE_NOTIFY=1 (set by the unattended auto-update task) makes the
@@ -2433,10 +2677,46 @@ if command -v systemd-run >/dev/null 2>&1 && [ -d "$XDG_RUN" ]; then
   #
   # setsid is NOT hoisted out of this branch on purpose: macOS has no setsid at
   # all (measured), and this branch only runs where systemd-run exists.
+  FINALIZE_STARTED="${FINALIZE_SCRIPT%.sh}.started"; rm -f "$FINALIZE_STARTED" 2>/dev/null
+  # FINMARKERCLEAR1120: an old marker that rm -f cannot clear (a folder, or a
+  # file in a folder that is not writable) made the fallback below believe the
+  # finalizer had started, so no finalizer ran at all. This run then uses a
+  # marker name of its own; plain shell only, the PATH here may be minimal.
+  # The replacement name is cleared first, because a recycled pid can find an
+  # earlier run's file there.
+  if [ -e "$FINALIZE_STARTED" ] || [ -L "$FINALIZE_STARTED" ]; then
+    FINALIZE_OWN="${FINALIZE_SCRIPT%.sh}.started.$$"; rm -f "$FINALIZE_OWN" 2>/dev/null
+    if [ ! -e "$FINALIZE_OWN" ] && [ ! -L "$FINALIZE_OWN" ]; then
+      echo "[update] the old finalizer start marker $FINALIZE_STARTED could not be removed; this run uses $FINALIZE_OWN" >> "$FINALIZE_LOG" 2>/dev/null
+      FINALIZE_STARTED="$FINALIZE_OWN"
+    elif [ -f "$FINALIZE_OWN" ] && [ ! -L "$FINALIZE_OWN" ] && { : > "$FINALIZE_OWN"; } 2>/dev/null; then
+      # The leftover replacement is a regular file this shell could truncate (a
+      # plain ': >', so noclobber and the append-only attribute make it fail, as
+      # they would in the wrapper), so the wrapper can write it and the run
+      # stays inside the scope. Known limit: if
+      # systemd-run then cannot start, the fallback sees the leftover file and
+      # does not run the finalizer (0 runs), as this case behaved before
+      # FINMARKERCLEAR1120 too.
+      FINALIZE_OLD="$FINALIZE_STARTED"
+      echo "[update] the old finalizer start marker $FINALIZE_OLD and $FINALIZE_OWN could not be removed; $FINALIZE_OWN could be truncated, so this run reuses it" >> "$FINALIZE_LOG" 2>/dev/null
+      FINALIZE_STARTED="$FINALIZE_OWN"
+    else
+      echo "[update] the old finalizer start marker $FINALIZE_STARTED and $FINALIZE_OWN could not be removed; the finalizer starts through the fallback only" >> "$FINALIZE_LOG" 2>/dev/null
+      # With an empty marker path the wrapper's `: > "$1"` fails, so the wrapper
+      # exits 1 before running the finalizer, and the fallback's `[ -e "" ]` is
+      # false, so the finalizer runs exactly once, through the fallback.
+      FINALIZE_STARTED=""
+    fi
+  fi
+  # FINONCE1120: systemd-run --scope returns the command's exit code. A
+  # rolled-back/failed finalizer used to run twice, and the second run wrote
+  # a false success. The marker limits the fallback to the case where
+  # systemd-run did not start the finalizer. If writing the marker fails, the
+  # wrapper exits before running the finalizer so the fallback runs it once.
   XDG_RUNTIME_DIR="$XDG_RUN" setsid systemd-run --user --scope --collect --quiet \
-    bash "$FINALIZE_SCRIPT" "${FINALIZE_ARGS[@]}" \
+    bash -c ': > "$1" || exit 1; shift; exec "$@"' finalize-start "$FINALIZE_STARTED" bash "$FINALIZE_SCRIPT" "${FINALIZE_ARGS[@]}" \
     < /dev/null >> "$FINALIZE_LOG" 2>&1 \
-    || setsid bash "$FINALIZE_SCRIPT" "${FINALIZE_ARGS[@]}" < /dev/null >> "$FINALIZE_LOG" 2>&1 &
+    || { [ -e "$FINALIZE_STARTED" ] || setsid bash "$FINALIZE_SCRIPT" "${FINALIZE_ARGS[@]}" < /dev/null >> "$FINALIZE_LOG" 2>&1; } &
 elif command -v setsid >/dev/null 2>&1; then
   # macOS/launchd or no user-systemd: no cgroup self-kill. Detach in the
   # background so a parent signal during restart cannot abort the health/
@@ -2483,6 +2763,37 @@ if [ -f "$_env_check_cli" ] && command -v node >/dev/null 2>&1; then
     fi
   done
 fi
+
+# BRIDGESSHDSTREAMLOCAL1207: an install made before the installer's sshd step may still let this user open a
+# unix-socket listener through sshd. Closing it needs root, which this update does not have: one line names the root
+# command (the official copy of this version, fetched into a root-owned temp dir, never this checkout). Linux only,
+# printed only while the answer is open or cannot be proven (silent when this user's drop-in from the step is in place
+# unchanged: placed); a hint, never a failure.
+_sl_cli="$INSTALL_DIR/dist/sshd-streamlocal-status-cli.js"
+if [ -f "$_sl_cli" ] && command -v node >/dev/null 2>&1; then
+  _sl_state="$(node "$_sl_cli" 2>/dev/null || true)"
+  _sl_user="$(id -un)"
+  _sl_ref="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || echo main)"
+  _sl_cmd="sudo bash -c 'd=\$(mktemp -d) && curl -fsSL https://raw.githubusercontent.com/Szotasz/marveen/${_sl_ref}/scripts/sshd-streamlocal-lock.sh -o \"\$d/sshd-streamlocal-lock.sh\" && bash \"\$d/sshd-streamlocal-lock.sh\" --user ${_sl_user}'"
+  case "$_sl_state" in
+    open)
+      if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
+        echo -e "  ${ORANGE:-}⚠${NC:-} Security: sshd still lets the user ${_sl_user} open a unix-socket forward. Run once as an administrator:"
+      else
+        echo -e "  ${ORANGE:-}⚠${NC:-} Biztonság: az sshd még engedi, hogy ${_sl_user} unix-socket továbbítást nyisson. Egy rendszergazda futtassa egyszer:"
+      fi
+      echo "    $_sl_cmd" ;;
+    unknown)
+      if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then
+        echo -e "  ${DIM:-}The sshd unix-socket setting for ${_sl_user} cannot be checked without root. If a Bridge is paired with this machine, run once as an administrator:${NC:-}"
+      else
+        echo -e "  ${DIM:-}Az sshd unix-socket beállítása (${_sl_user}) rendszergazdai jog nélkül nem ellenőrizhető. Ha ehhez a géphez Bridge van párosítva, egy rendszergazda futtassa egyszer:${NC:-}"
+      fi
+      echo "    $_sl_cmd" ;;
+  esac
+  unset _sl_state _sl_user _sl_ref _sl_cmd
+fi
+unset _sl_cli
 
 echo ""
 if [[ "${MARVEEN_LANG:-hu}" == "en" ]]; then

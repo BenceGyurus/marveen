@@ -77,7 +77,7 @@ describe('the Channels tab toasts come from the language files', () => {
 
   it('an error is shown as "<common.error>: <message>" at all seven places', () => {
     for (const src of [CONNECT, APPROVE_PAIRING, REMOVE_ALLOWED, GENERATE_INVITE, REVOKE_INVITE, SUBMIT_APPROVE, DENY_REQUEST]) {
-      expect(src).toContain("showToast(`${t('common.error')}: ${err.message}`)")
+      expect(src).toContain("showToast(`${t('common.error')}: ${err.message}`, 'error')")
     }
   })
 
@@ -87,13 +87,13 @@ describe('the Channels tab toasts come from the language files', () => {
       const field = { ...btn(), value: '123:abc' }
       const handler = new Function(
         'currentAgent', 'document', 'currentChannelProvider', 'channelApiBase', 'fetch', 'showSudoModal', 't', 'showToast',
-        'getProviderLabel', 'mainAgentId', 'refreshMainChannelUnconfBanner', 'openAgentDetail', 'loadAgents', `return ${CONNECT}`,
+        'getProviderLabel', 'mainAgentId', 'refreshMainChannelUnconfBanner', 'openAgentDetail', 'loadAgents', 'engineStartErrorText', `return ${CONNECT}`,
       )(
         { name: 'anna' }, { getElementById: (id: string) => (id === 'chTokenInput' ? field : btn()) }, 'telegram',
         () => '/api/agents/anna/channel',
         async () => ({ status: reply.status, ok: reply.status < 300, json: async () => reply.data }),
         () => {}, makeT(lang), (m: string) => { toasts.push(m) },
-        () => 'Telegram', () => 'marveen', async () => {}, async () => {}, () => {},
+        () => 'Telegram', () => 'marveen', async () => {}, async () => {}, () => {}, (s: unknown) => (s ? String(s) : ''),
       ) as () => Promise<void>
       await handler()
       return toasts

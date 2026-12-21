@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +20,9 @@ import {
   unregisterHeadlessAgent,
 } from '../web/headless-runner.js'
 import { detectPaneState } from '../pane-state.js'
+
+beforeEach(() => vi.stubEnv('MARVEEN_HEADROOM', '0'))
+afterEach(() => vi.unstubAllEnvs())
 
 describe('FleetGovernor & Hardware-Aware Concurrency', () => {
   it('caps 4 vCPU / 12 GB RAM host to 3 concurrent turns', () => {
@@ -221,6 +224,23 @@ describe('Headless Non-Tmux Runner', () => {
     expect(captureHeadlessPane('agent-test-agy')).toBeNull()
   })
 
+  it('routes headless prompts through the agent-process emit guard', async () => {
+    const { sendPromptToSession, sessionExistsOnHost } = await import('../web/agent-process.js')
+    registerHeadlessAgent({
+      name: 'guard-fixture', session: 'agent-guard-fixture', cliType: 'agy',
+      model: 'agy:gemini-3-pro', dir: tmpdir(), skipPermissions: false, fresh: true,
+    })
+    try {
+      expect(sessionExistsOnHost(null, 'agent-guard-fixture')).toBe(true)
+      await expect(sendPromptToSession('agent-guard-fixture', 'held prompt', null, {
+        emitGuard: pane => pane?.endsWith('[marveen-headless:idle]') ? 'delivery is held' : null,
+      })).resolves.toBe('aborted-guard')
+      expect(captureHeadlessPane('agent-guard-fixture')).not.toContain('held prompt')
+    } finally {
+      unregisterHeadlessAgent('guard-fixture')
+    }
+  })
+
   it('executes real codex JSONL and agy headless subprocess turns end-to-end without tmux', async () => {
     const binDir = mkdtempSync(join(tmpdir(), 'marveen-headless-e2e-'))
     const origPath = process.env.PATH
@@ -265,11 +285,11 @@ console.log('agy-ok:' + args.join('|'));
 
       const t1 = await enqueueHeadlessPrompt('agent-e2e-codex', 'first prompt')
       expect(t1.ok).toBe(true)
-      expect(t1.text).toContain('codex-ok:exec,--json,--dangerously-bypass-approvals-and-sandbox,-m,gpt-5.4,-:first prompt')
+      expect(t1.text).toContain('codex-ok:-c,mcp_servers.marveen_telegram.enabled=false,exec,--json,--dangerously-bypass-approvals-and-sandbox,-m,gpt-5.4,-:first prompt')
 
       const t2 = await enqueueHeadlessPrompt('agent-e2e-codex', 'second prompt')
       expect(t2.ok).toBe(true)
-      expect(t2.text).toContain('codex-ok:exec,resume,thr_e2e_42,--json')
+      expect(t2.text).toContain('codex-ok:-c,mcp_servers.marveen_telegram.enabled=false,exec,resume,thr_e2e_42,--json')
       expect(captureHeadlessPane('agent-e2e-codex')).toContain('turns: 2')
       unregisterHeadlessAgent('e2e-codex')
 
@@ -282,10 +302,39 @@ console.log('agy-ok:' + args.join('|'));
         timeoutMs: 10_000,
       })
       expect(w1.ok).toBe(true)
-      expect(w1.text).toContain('agy-ok:--dangerously-skip-permissions|--model|gemini-3-pro|-p|summarize')
+      expect(w1.text).toContain('agy-ok:--model|gemini-3-pro|-p|summarize')
+      expect(w1.text).not.toContain('--dangerously-skip-permissions')
     } finally {
       process.env.PATH = origPath
       rmSync(binDir, { recursive: true, force: true })
+    }
+  })
+
+  it('starts fresh after an AGY turn fails before creating a conversation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'marveen-headless-retry-'))
+    const cli = join(dir, 'agy')
+    const oldPath = process.env.PATH
+    try {
+      writeFileSync(cli, `#!/bin/sh
+case "$*" in
+  *fail-first*) exit 7;;
+  *--continue*) exit 9;;
+  *) echo recovered;;
+esac
+`, { mode: 0o755 })
+      process.env.PATH = `${dir}:${oldPath ?? ''}`
+      registerHeadlessAgent({
+        name: 'retry-agy', session: 'agent-retry-agy', cliType: 'agy',
+        model: 'agy:gemini-3-pro', dir, skipPermissions: false, fresh: true,
+      })
+      await expect(enqueueHeadlessPrompt('agent-retry-agy', 'fail-first')).resolves.toMatchObject({ ok: false })
+      await expect(enqueueHeadlessPrompt('agent-retry-agy', 'second attempt')).resolves.toEqual({
+        ok: true, text: 'recovered',
+      })
+    } finally {
+      unregisterHeadlessAgent('retry-agy')
+      process.env.PATH = oldPath
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

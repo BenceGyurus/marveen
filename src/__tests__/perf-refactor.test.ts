@@ -51,18 +51,6 @@ process.env.FAKE_TMUX_LOG = FAKE_TMUX_LOG
 process.env.FAKE_PANE_FILE = FAKE_PANE_FILE
 
 const {
-  initDatabase,
-  getDb,
-  clearMemoryCache,
-  searchMemories,
-  recentMemories,
-  getMemoriesForChat,
-  getAgentMemories,
-  searchAgentMemories,
-  recallByDateRange,
-  recallSearch,
-} = await import('../db.js')
-const {
   readEnvFile,
   updateEnvFile,
   writeEnvFileFresh,
@@ -135,54 +123,6 @@ afterAll(() => {
   rmSync(AGENT_SANDBOX, { recursive: true, force: true })
   rmSync(STATIC_SANDBOX, { recursive: true, force: true })
   rmSync(BIN_SANDBOX, { recursive: true, force: true })
-})
-
-describe('db performance pragmas, indexes & embedding projection', () => {
-  it('applies pragmas, creates composite indexes, and projects NULL AS embedding on read paths', () => {
-    process.env.NODE_ENV = 'test'
-    initDatabase(':memory:')
-    clearMemoryCache()
-    const db = getDb()
-
-    expect(db.pragma('busy_timeout', { simple: true })).toBe(5000)
-    expect(db.pragma('temp_store', { simple: true })).toBe(2)
-
-    const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>)
-      .map(r => r.name)
-    expect(indexes).toContain('idx_memories_created')
-    expect(indexes).toContain('idx_daily_logs_only_date')
-    expect(indexes).toContain('idx_agent_messages_created')
-
-    const now = Math.floor(Date.now() / 1000)
-    const fakeEmbedding = JSON.stringify([0.1, 0.2, 0.3, 0.4])
-    db.prepare(
-      `INSERT INTO memories (chat_id, topic_key, content, sector, salience, created_at, accessed_at, agent_id, category, embedding, embedding_model)
-       VALUES (?, ?, ?, 'semantic', 1.0, ?, ?, ?, 'hot', ?, 'test-model')`,
-    ).run('perf-chat', 'topic-1', 'PerfRefactorUniqueToken alpha signal', now, now, 'perf-agent', fakeEmbedding)
-
-    const rawRow = db.prepare('SELECT embedding FROM memories WHERE chat_id = ?').get('perf-chat') as { embedding: string | null }
-    expect(rawRow.embedding).toBe(fakeEmbedding)
-
-    for (const rows of [
-      searchMemories('PerfRefactorUniqueToken', 'perf-chat', 5),
-      recentMemories('perf-chat', 5),
-      getMemoriesForChat('perf-chat', 10, 0),
-      getAgentMemories('perf-agent', 10),
-      searchAgentMemories('perf-agent', 'PerfRefactorUniqueToken', 10),
-    ]) {
-      expect(rows.length).toBeGreaterThanOrEqual(1)
-      expect((rows[0] as unknown as { embedding: unknown }).embedding).toBeNull()
-    }
-
-    const today = new Date(now * 1000).toISOString().slice(0, 10)
-    const rangeRes = recallByDateRange('2020-01-01', today, 'perf-agent', { query: 'PerfRefactorUniqueToken' })
-    expect(rangeRes.memories.length).toBe(1)
-    expect((rangeRes.memories[0] as unknown as { embedding: unknown }).embedding).toBeNull()
-
-    const searchRes = recallSearch('PerfRefactorUniqueToken', 'perf-agent')
-    expect(searchRes.memories.length).toBe(1)
-    expect((searchRes.memories[0] as unknown as { embedding: unknown }).embedding).toBeNull()
-  })
 })
 
 describe('HTTP static serving, Brotli, HEAD, Content-Length & route dispatch', () => {

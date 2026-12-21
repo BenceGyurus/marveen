@@ -269,39 +269,63 @@ export const CONTEXT_LIMIT_TIERS = [200_000, 500_000, 1_000_000] as const
  * on 2026-07-27, two of them killing samu mid-task and losing dispatched
  * instructions).
  *
- * Sonnet stays at 200k deliberately: this host has never observed a sonnet
- * session above 198k (sonnet-5 max 197,885 across 14 days), so 200k is the
- * evidenced effective window there. Sonnet 5.5 is the exception, measured
- * 2026-10-12: its Claude Code status bar reports a 1M window (trinity
- * 216k/1M, arnold 201k/1M) while the 200k guess read those sessions as
- * 110% and ~100% and force-restarted both at ~20% real usage. Haiku 4.5 is
- * 200k by spec. Unknown models stay conservative at 200k -- calibrateLimit
+ * Sonnet 5 and later run 1M too. Sonnet 5.5 was measured first (2026-10-12):
+ * its Claude Code status bar reports a 1M window (trinity 216k/1M, arnold
+ * 201k/1M) while the 200k guess read those sessions as 110% and ~100% and
+ * force-restarted both at ~20% real usage. Plain sonnet-5 had stayed at 200k
+ * on a "never observed above 198k" reading, which is absence of evidence: the
+ * model catalog inside the client states `"claude-sonnet-5",context:{window:1e6`
+ * (bin/claude.exe, read on 2.1.332), and a claude-sonnet-5 transcript on
+ * another install reaches 765k. Under-sizing it reads a session at 20% real
+ * usage as full, which is exactly when the runner restarts a healthy agent.
+ * The catalog is the primary source; re-read it after a client upgrade rather
+ * than trusting this list. Haiku 4.5 is 200k by spec. Unknown models stay conservative at 200k -- calibrateLimit
  * and the runner's persisted high-water mark step the denominator up from
  * live evidence, and over-estimating would blind the proactive tiers (the
  * 2026-07-26 failure mode), while under-estimating is loud and
  * self-correcting.
  */
-const ONE_MILLION_FAMILIES = [/fable-\d/, /mythos-\d/, /opus-4-[6-9]/, /opus-[5-9]\b/, /sonnet-5-[5-9]/]
+const ONE_MILLION_FAMILIES = [/fable-\d/, /mythos-\d/, /opus-4-[6-9]/, /opus-[5-9]\b/, /sonnet-[5-9]\b/]
 
 export function contextLimitForModel(model: string | null | undefined): number {
-  if (typeof model !== 'string') return 200_000
+  return contextWindowForModel(model).limit
+}
+
+/** The id to size a session's window from, given the id its TRANSCRIPT reports and the id it was LAUNCHED with. A
+ *  transcript carries the API id, which never has the "[1m]" marker, so a main session launched as "<id>[1m]" was sized
+ *  as the bare id: 200k for fable-5-2, a handoff at a fifth of the real window (measured: calls of 976k tokens in
+ *  transcripts that say "claude-fable-5-2"). The marker comes back only when the launch id names the very model the
+ *  transcript reports; any other pair returns the transcript's id unchanged. */
+export function withLaunchWindowMarker(measured: string | null, launched: string | null | undefined): string | null {
+  if (!measured || typeof launched !== 'string') return measured
+  const bare = (s: string): string => s.trim().toLowerCase().replace(/\[1m\]$/, '')
+  return /\[1m\]$/i.test(launched.trim()) && bare(launched) === bare(measured) ? launched.trim() : measured
+}
+
+/** CTXUNKNOWNMODEL1122: false when the window below is only the 200k fallback, not a decision for this model id. */
+export function isKnownContextModel(model: string | null | undefined): boolean {
+  return contextWindowForModel(model).known
+}
+
+// Anthropic families whose window Claude Code itself knows; the ones not listed above stay at 200k by evidence or spec
+// (see the doc comment of contextLimitForModel).
+const KNOWN_200K_FAMILIES = [/sonnet/, /haiku/, /opus/, /fable/, /mythos/]
+
+/** The base window and whether it was decided for this id (known) or is the 200k fallback. One source for both. */
+export function contextWindowForModel(model: string | null | undefined): { limit: number; known: boolean } {
+  const known = (limit: number) => ({ limit, known: true })
+  if (typeof model !== 'string') return { limit: 200_000, known: false }
   const m = model.toLowerCase().replace(/^(?:claude|codex|agy):/, '')
-  if (m.includes('[1m]')) return 1_000_000
-  if (/^(?:google\/)?gemini-/.test(m)) return 1_000_000
-  if (/^(?:openai\/)?gpt-4\.1/.test(m)) return 1_000_000
-  if (/^(?:openai\/)?gpt-5/.test(m)) return 400_000
-  // Fable 5.2 (FABLE52SELECTOR1109, measured 2026-11-09): the model has a 1M
-  // window (official models overview), but Claude Code 2.1.319, the fleet's
-  // CLI, does not know the id yet: `claude -p --model claude-fable-5-2` warns
-  // [claude-code:unrecognized_model] and reports contextWindow 200000 /
-  // maxOutputTokens 32000 in modelUsage, where claude-fable-5-1 on the same CLI
-  // reports 1000000 / 64000. The CLI therefore reports a 200k window for the
-  // session (inferred from that metadata; a 200k+ session was not run to watch
-  // a cap), and reading it against 1M would blind the proactive tiers (the
-  // 2026-07-26 failure mode above) if the CLI acts on what it reports. Drop
-  // this line once the CLI reports 1M for the id.
-  if (/fable-5-2\b/.test(m)) return 200_000
-  if (ONE_MILLION_FAMILIES.some(rx => rx.test(m))) return 1_000_000
+  if (m.includes('[1m]')) return known(1_000_000)
+  if (/^(?:google\/)?gemini-/.test(m)) return known(1_000_000)
+  if (/^(?:openai\/)?gpt-4\.1/.test(m)) return known(1_000_000)
+  if (/^(?:openai\/)?gpt-5/.test(m)) return known(400_000)
+  // Fable 5.2 has no line of its own: Claude Code 2.1.341 reports contextWindow 1000000 for the bare id
+  // claude-fable-5-2 (claude -p, modelUsage, measured 2026-12-12), so the 1M family rule below applies. The 200k
+  // line it replaces (FABLE52SELECTOR1109) was measured on 2.1.319, which did not know the id yet. On an older CLI that
+  // still reports 200k for the bare id, the session's own measured compaction point (compactionPoint) corrects the
+  // reading, but only after that session's first automatic compaction: until then its proactive tiers come late.
+  if (ONE_MILLION_FAMILIES.some(rx => rx.test(m))) return known(1_000_000)
   // minimax-m3 is a special case, NOT a general "trust the vendor" precedent
   // (see deepseek-v4-pro below, which stays 200_000 on live measurement).
   // MiniMax's own /anthropic compat endpoint misreports 200K in its model
@@ -312,7 +336,7 @@ export function contextLimitForModel(model: string | null | undefined): number {
   // "999k left"). This 1M and that env var override are a pair: dropping the
   // override without reverting this would under-restart against a window the
   // CLI no longer has.
-  if (m.startsWith('minimax-')) return 1_000_000
+  if (m.startsWith('minimax-')) return known(1_000_000)
   // Same pairing for OpenRouter's DeepSeek V4 family: OpenRouter lists a
   // 1,048,576-token context for deepseek/deepseek-v4* (models API, 2026-10-12),
   // but Claude Code does not know these ids and caps the session at 200k
@@ -320,8 +344,9 @@ export function contextLimitForModel(model: string | null | undefined): number {
   // agent-process.ts exports CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000 for exactly
   // the ids this predicate accepts. The direct-API deepseek-v4-pro (no
   // "deepseek/" prefix) is untouched and stays 200k.
-  if (isOpenRouterOneMillionModel(m)) return 1_000_000
-  return 200_000
+  if (isOpenRouterOneMillionModel(m)) return known(1_000_000)
+  if (/^deepseek-v4/.test(m) || KNOWN_200K_FAMILIES.some(rx => rx.test(m))) return known(200_000)
+  return { limit: 200_000, known: false }
 }
 
 /** OpenRouter model ids that run a 1M window once Claude Code is told so via
@@ -379,6 +404,72 @@ export function calibrateLimit(observedTokens: number, baseLimit: number): numbe
     if (tier > limit) limit = tier
   }
   return limit
+}
+
+/**
+ * CGCOMPACT1212: Claude Code auto-compacts a session well before a 1M window fills (measured on this host 2026-12-12:
+ * 73 of 84 automatic compactions at 340k-400k, none above 400k, on "[1m]" sessions), so measured against 1M the act
+ * (90%) and hard (97%) tiers were never reached and the guard had not stepped in for nine days. The window the guard
+ * measures against is therefore the smaller of the model's window and the compaction point. Windows of 200k and less
+ * are left as they were.
+ */
+export function capAtCompaction(window: number, compactAt: number | null): number {
+  if (compactAt === null || window <= CONTEXT_LIMIT_TIERS[0]) return window
+  return Math.min(window, compactAt)
+}
+
+/**
+ * Where Claude Code compacts a native-1M Anthropic model on its default "auto" window, used until the session has
+ * compacted once and nothing is set. Source, the official docs (code.claude.com/docs/en/model-config, read
+ * 2026-12-12): "On `auto` at 400K, compaction runs at about 367K tokens", for "Current models with a native 1M window
+ * ... the Fable models, Sonnet 5 and later, Haiku 5.5, and Opus 4.7 and later". Measured on this host the same day:
+ * fleet median 367k. Some sessions run past it (resumed conversations above 400k, scheduled tasks); there the handoff
+ * comes early, which is the loud and self-correcting direction. The figure is tied to the CLI version (measured
+ * with Claude Code 2.1.341): a CLI that moves its default window or its margin moves this point.
+ */
+export const DEFAULT_1M_COMPACT_POINT = 367_000
+
+/** The default "auto" window DEFAULT_1M_COMPACT_POINT belongs to (the same docs line: "On `auto` at 400K"). */
+export const DEFAULT_AUTO_COMPACT_WINDOW = 400_000
+
+/**
+ * Where the CLI compacts under a CONFIGURED auto-compact window (CLAUDE_CODE_AUTO_COMPACT_WINDOW, autoCompactWindow):
+ * not at the window itself. Only one pair is measured, the default 400k window and its 367k point; for any other window
+ * the point is an estimate from that one pair, taken in the loud direction (a too-small point hands off early, a
+ * too-large one leaves the guard blind): the smaller of the window less the same margin and the window times the same
+ * ratio. Never above the window, and above zero for every window the CLI accepts (AUTO_COMPACT_WINDOW_MIN).
+ */
+export function compactPointForWindow(window: number): number {
+  const margin = DEFAULT_AUTO_COMPACT_WINDOW - DEFAULT_1M_COMPACT_POINT
+  return Math.min(window - margin, Math.floor((window * DEFAULT_1M_COMPACT_POINT) / DEFAULT_AUTO_COMPACT_WINDOW))
+}
+
+/** DEFAULT_1M_COMPACT_POINT for an Anthropic model id the guard sizes at 1M; null for any other id, so a custom
+ *  provider's or another vendor's 1M window is capped only by what is set or measured. */
+export function defaultCompactPoint(model: string | null | undefined): number | null {
+  if (typeof model !== 'string') return null
+  const m = model.toLowerCase()
+  if (!/(claude|fable|mythos|opus|sonnet|haiku)/.test(m) || /^(minimax-|deepseek)/.test(m)) return null
+  return contextWindowForModel(model).limit >= 1_000_000 ? DEFAULT_1M_COMPACT_POINT : null
+}
+
+/** The smallest auto-compact window Claude Code accepts (its own setting text: "in tokens (at least 100000)"). */
+export const AUTO_COMPACT_WINDOW_MIN = 100_000
+
+/**
+ * An `autoCompactWindow` setting or CLAUDE_CODE_AUTO_COMPACT_WINDOW value as tokens: a number, or a string such as
+ * "400000", "400k" or "1M" (the forms the docs give for the variable). Null for "auto", a missing or malformed value, or one under the CLI's minimum (which the CLI
+ * itself ignores).
+ */
+export function parseAutoCompactWindow(raw: unknown): number | null {
+  let v: number
+  if (typeof raw === 'number') v = raw
+  else if (typeof raw === 'string') {
+    const m = /^\s*(\d+(?:\.\d+)?)\s*([km])?\s*$/i.exec(raw)
+    if (!m) return null
+    v = Number(m[1]) * (m[2] ? (m[2].toLowerCase() === 'k' ? 1_000 : 1_000_000) : 1)
+  } else return null
+  return Number.isFinite(v) && v >= AUTO_COMPACT_WINDOW_MIN ? Math.floor(v) : null
 }
 
 export type GuardPhase = 'idle' | 'await-handoff' | 'await-ready' | 'cooldown'
@@ -1876,3 +1967,6 @@ export function contextGuardTokenRefusals(before: ContextGuardConfig, after: Con
   }
   return out
 }
+
+/** No context measurement or restart decisions for the Codex pilot. */
+export function contextGuardSupportsEngine(engine: string): boolean { return engine === 'claude' }

@@ -1,0 +1,207 @@
+// AGENTCREATEPR3-1119: an agent_create approval on the owner's Gromzo app, through mxd's decisions verbs
+// (GROMZODONTES1030). The server posts the stored spec's own text as an approval row; the owner answers it from a signed
+// Gromzo device; a watcher here reads the answer from mxd's store and decides the approval through the core, bound to
+// the content hash the posted row showed.
+//
+// The double spend (Samu's card): mxd spends an approval once (decision_consume), and the core decides once. The order:
+//   1. our row pending -> consuming (compare-and-set: one watcher round owns it);
+//   2. mxd decision_consume (the category's kind, mxd's hash, the category's gate);
+//      a refusal or an error: back to pending, nothing decided, nothing created;
+//   3. the core decides (approved, bound to the approval's content hash); decided -> done.
+//      mxd spent it but the core did not decide: failed, the main agent is alerted, nothing created.
+// A rejection decides through the core directly (mxd has nothing to spend for a rejection).
+// Before every post, a capability probe (Samu 81756, 3): an mxd older than the decisions verbs leaves the adapter off,
+// loudly; an mxd that cannot be reached now is "not available", never "old".
+// VOICEACTION1204: the same post and watcher serve every category in GROMZO_KINDS (agent_create, voice_action); the
+// mxd kind/gate and the alert label come from the approval's category, the row text from the category's renderer.
+// AGCREATEKIND1204: mxd reserves every kind starting with "agent_" for the agent path and refuses it on the dashboard's
+// decision_post (bad_kind), so agent_create is posted as create_agent; our own approval category stays agent_create.
+import { decideApproval, createAgentMessage, recordApprovalGromzoPost, pendingApprovalGromzoPosts, consumingApprovalGromzoPosts, moveApprovalGromzoPost, type Approval } from '../db.js'
+import { MAIN_AGENT_ID } from '../config.js'
+import { logger } from '../logger.js'
+import { renderAgentSpec } from './agent-create-spec.js'
+import { verifiedAgentSpec } from './approval-teams-card.js'
+import { renderVoiceAction, verifiedVoiceAction } from './voice-action-spec.js'
+import { probeDecisions, postDecision, getDecision, consumeDecision, mxdDashCall, type MxdDashCall } from './mxd-dash.js'
+import type { ApprovalLang } from './approval-texts.js'
+
+/** One category's mxd row: kind and gate (never starting with MXD_RESERVED_KIND_PREFIX), the alert label, and what an
+ *  alert says did not happen when the request was not approved. */
+export interface GromzoKind { kind: string; gate: string; label: string; notDone: string }
+export const GROMZO_KINDS: Readonly<Record<string, GromzoKind>> = {
+  agent_create: { kind: 'create_agent', gate: 'create_agent', label: 'agent_create', notDone: 'ügynök NEM jött létre' },
+  voice_action: { kind: 'voice_action', gate: 'voice_action', label: 'voice_action', notDone: 'a fő ügynök NEM kapta meg a szöveget' },
+}
+export const GROMZO_DECISION_KIND = GROMZO_KINDS.agent_create.kind
+export const GROMZO_DECISION_GATE = GROMZO_KINDS.agent_create.gate
+/** mxd's reserved prefix (the agent path's kinds): a dashboard post or consume with it is refused here, before mxd. */
+export const MXD_RESERVED_KIND_PREFIX = 'agent_'
+export function mxdKindAllowed(kind: string): boolean { return !kind.startsWith(MXD_RESERVED_KIND_PREFIX) }
+/** The consume answers that mean "mxd could not be asked now" (a socket error or timeout is reported as unreachable;
+ *  unavailable is mxd's own "decisions not available"): retried. Every other code fails the row. */
+export const GROMZO_TRANSIENT_CONSUME_CODES: ReadonlySet<string> = new Set(['unreachable', 'timeout', 'unavailable'])
+
+export interface GromzoDecisionDeps {
+  call: MxdDashCall
+  alert: (text: string) => void
+}
+const defaultDeps: GromzoDecisionDeps = {
+  call: (r) => mxdDashCall(r),
+  alert: (text) => { try { createAgentMessage('system', MAIN_AGENT_ID, text) } catch (err) { logger.error({ err }, 'Gromzo approval alert failed') } },
+}
+
+export type GromzoPostOutcome = 'posted' | 'old_mxd' | 'unavailable' | 'not_verifiable' | 'refused' | 'reserved_kind'
+
+/** The row text of a request whose stored spec still hashes to its content hash; null when it cannot be verified. */
+function gromzoRowText(approval: Approval, lang: ApprovalLang): string | null {
+  if (!approval.content_hash) return null
+  if (approval.category === 'agent_create') {
+    const spec = verifiedAgentSpec(approval)
+    return spec ? renderAgentSpec(spec, approval.content_hash, lang) : null
+  }
+  if (approval.category === 'voice_action') {
+    const spec = verifiedVoiceAction(approval)
+    return spec ? renderVoiceAction(spec, approval.content_hash, lang) : null
+  }
+  return null
+}
+
+/** Posts the approval to the owner's Gromzo app. Never throws; the outcome says why it did not go out. */
+export async function postApprovalToGromzo(approval: Approval, lang: ApprovalLang, deps: GromzoDecisionDeps = defaultDeps): Promise<GromzoPostOutcome> {
+  const k = GROMZO_KINDS[approval.category]
+  const label = k?.label ?? approval.category
+  try {
+    if (!k) return 'not_verifiable'
+    if (!mxdKindAllowed(k.kind) || !mxdKindAllowed(k.gate)) {
+      logger.error({ approvalId: approval.id, kind: k.kind, gate: k.gate }, `${label}: the mxd kind is reserved for the agent path; not posted (the dashboard decides)`)
+      return 'reserved_kind'
+    }
+    const text = gromzoRowText(approval, lang)
+    if (!text || !approval.content_hash) return 'not_verifiable'
+    const cap = await probeDecisions(deps.call)
+    if (cap === 'old_mxd') {
+      logger.error({ approvalId: approval.id }, `${label}: this mxd has no decisions verbs (older than 84ef8fe): the Gromzo approval is OFF, decide on the dashboard`)
+      deps.alert(`[${label}] A Gromzo-jóváhagyás nem érhető el: a telepített mxd régebbi a döntés-igéknél (84ef8fe). A kérés (${approval.id}) a dashboardon dönthető el.`)
+      return 'old_mxd'
+    }
+    if (cap === 'unavailable') {
+      logger.warn({ approvalId: approval.id }, `${label}: mxd is not reachable now; the Gromzo approval was not posted (the dashboard decides)`)
+      return 'unavailable'
+    }
+    const r = await postDecision(deps.call, approval.id, k.kind, {
+      text,
+      spec_hash: approval.content_hash,
+    })
+    if (!r.ok) {
+      logger.warn({ approvalId: approval.id, code: r.code }, `${label}: mxd refused the Gromzo approval row (the dashboard decides)`)
+      deps.alert(`[${label}] Az mxd visszautasította a Gromzo-jóváhagyás kiküldését (${r.code}), ezért a kérés (${approval.id}) nem jelent meg a Gromzo-appban. A dashboardon dönthető el.`)
+      return 'refused'
+    }
+    recordApprovalGromzoPost(approval.id, r.hash, approval.content_hash)
+    logger.info({ approvalId: approval.id }, `${label} approval posted to the owner's Gromzo app`)
+    return 'posted'
+  } catch (err) {
+    logger.error({ approvalId: approval.id, err: err instanceof Error ? err.message : String(err) }, `${label}: the Gromzo post failed`)
+    return 'unavailable'
+  }
+}
+/** The agent_create name of the post (routes/approvals.ts and its tests). */
+export const postAgentCreateToGromzo = postApprovalToGromzo
+
+export type GromzoTickResult = { approvalId: string; outcome: string }
+
+/** One watcher round over the pending rows: reads each answer from mxd and decides (see the order above). */
+export async function gromzoDecisionTick(deps: GromzoDecisionDeps = defaultDeps): Promise<GromzoTickResult[]> {
+  const out: GromzoTickResult[] = []
+  for (const row of pendingApprovalGromzoPosts()) {
+    const id = row.approval_id
+    const k = GROMZO_KINDS[row.category ?? '']
+    // a row of a category without a kind map entry is never decided from (nothing posts one)
+    if (!k) { out.push({ approvalId: id, outcome: 'unknown_category' }); continue }
+    let got
+    try { got = await getDecision(deps.call, id) } catch { out.push({ approvalId: id, outcome: 'unreachable' }); continue }
+    if (!got.ok) { out.push({ approvalId: id, outcome: `get_${got.code}` }); continue }
+    if (got.state === 'open') { out.push({ approvalId: id, outcome: 'open' }); continue }
+    if (got.hash !== row.mxd_hash) {
+      // the row mxd answered is not the one we posted: never decide from it
+      moveApprovalGromzoPost(id, 'pending', 'failed', 'hash_mismatch')
+      deps.alert(`[${k.label}] A Gromzo-válasz (${id}) nem az általunk kiküldött sorra jött (hash-eltérés); nem döntöttem.`)
+      out.push({ approvalId: id, outcome: 'hash_mismatch' })
+      continue
+    }
+    if (got.choice === 'reject') {
+      const d = decideApproval({ approvalId: id, status: 'rejected', evidence: { channel: 'gromzo', mode: 'decision' } })
+      moveApprovalGromzoPost(id, 'pending', 'done', `rejected:${d.outcome}`)
+      out.push({ approvalId: id, outcome: `rejected:${d.outcome}` })
+      continue
+    }
+    if (got.choice !== 'approve') { out.push({ approvalId: id, outcome: 'unknown_choice' }); continue }
+    // 1. ours: pending -> consuming
+    if (!moveApprovalGromzoPost(id, 'pending', 'consuming')) { out.push({ approvalId: id, outcome: 'taken' }); continue }
+    // 2. mxd spends it
+    let spent
+    try { spent = await consumeDecision(deps.call, k.kind, row.mxd_hash, k.gate) } catch { spent = { ok: false as const, code: 'unreachable' } }
+    if (!spent.ok) {
+      // Dani N1 / Samu 81811: only a known transient answer is retried (back to pending); any other refusal
+      // (already_consumed: mxd spent it and the reply was lost; expired; not_found; kind_mismatch; an unknown code) can
+      // never succeed later, so it fails loudly instead of repeating every round in silence.
+      if (GROMZO_TRANSIENT_CONSUME_CODES.has(spent.code)) {
+        moveApprovalGromzoPost(id, 'consuming', 'pending', `consume_${spent.code}`)
+        logger.warn({ approvalId: id, code: spent.code }, `${k.label}: mxd could not be asked to spend the Gromzo approval now; nothing decided, it stays pending`)
+      } else {
+        moveApprovalGromzoPost(id, 'consuming', 'failed', `consume_${spent.code}`)
+        deps.alert(`[${k.label}] A Gromzo-jóváhagyást az mxd nem költötte el (${spent.code}), ezért a kérést (${id}) nem hagytam jóvá: ${k.notDone}. Nézd meg a dashboardon, és ha kell, döntsd el ott.`)
+      }
+      out.push({ approvalId: id, outcome: `consume_${spent.code}` })
+      continue
+    }
+    // 3. the core decides, bound to the content hash the posted row showed (never the approval's current one)
+    let outcome = 'not_found'
+    try {
+      outcome = decideApproval({ approvalId: id, status: 'approved', evidence: { channel: 'gromzo', mode: 'decision' }, expectedContentHash: row.spec_hash }).outcome
+    } catch (err) { outcome = `error:${err instanceof Error ? err.message : String(err)}` }
+    if (outcome === 'decided') {
+      moveApprovalGromzoPost(id, 'consuming', 'done', 'approved')
+      out.push({ approvalId: id, outcome: 'approved' })
+    } else {
+      moveApprovalGromzoPost(id, 'consuming', 'failed', `commit_${outcome}`)
+      // Samu 81801: a request the owner already decided elsewhere (the dashboard, another channel) is named as such
+      deps.alert(outcome === 'not_pending'
+        ? `[${k.label}] A Gromzo-jóváhagyást az mxd elköltötte, de a kérésről (${id}) közben már máshol (dashboard vagy másik csatorna) döntöttek; ez a Gromzo-válasz nem hozott létre semmit.`
+        : `[${k.label}] A Gromzo-jóváhagyást az mxd elköltötte, de a kérést (${id}) nem tudtam jóváhagyni (${outcome}): ${k.notDone}. Nézd meg a dashboardon.`)
+      out.push({ approvalId: id, outcome: `commit_${outcome}` })
+    }
+  }
+  return out
+}
+
+/** At the watcher's start (Samu 81801): a row left in "consuming" (the server stopped between mxd's consume and the
+ *  commit) is never resumed: mxd may have spent the owner's answer already, and the request was not decided. It goes to
+ *  failed (interrupted), and the main agent is alerted, as a failed commit is. Nothing is created. */
+export function sweepGromzoConsumingOnStart(deps: GromzoDecisionDeps = defaultDeps): string[] {
+  const swept: string[] = []
+  for (const row of consumingApprovalGromzoPosts()) {
+    if (!moveApprovalGromzoPost(row.approval_id, 'consuming', 'failed', 'interrupted')) continue
+    swept.push(row.approval_id)
+    const k = GROMZO_KINDS[row.category ?? ''] ?? { label: row.category ?? 'gromzo', notDone: 'semmi nem lett jóváhagyva' }
+    deps.alert(`[${k.label}] A Gromzo-jóváhagyás feldolgozása (${row.approval_id}) megszakadt (újraindulás az mxd-költés és a jóváhagyás között): ${k.notDone}. Nézd meg a dashboardon, és ha kell, kérd újra.`)
+  }
+  return swept
+}
+
+const TICK_MS = 15_000
+let timer: ReturnType<typeof setTimeout> | null = null
+/** Starts the watcher (server start): one round every 15 s while the server runs; a round that throws is logged. */
+export function startGromzoDecisionWatch(deps: GromzoDecisionDeps = defaultDeps): void {
+  if (timer) return
+  try { sweepGromzoConsumingOnStart(deps) } catch (err) { logger.error({ err: err instanceof Error ? err.message : String(err) }, 'agent_create Gromzo start-up sweep failed') }
+  const loop = () => {
+    timer = setTimeout(async () => {
+      try { await gromzoDecisionTick(deps) } catch (err) { logger.error({ err: err instanceof Error ? err.message : String(err) }, 'agent_create Gromzo watcher round failed') }
+      loop()
+    }, TICK_MS)
+    timer.unref?.()
+  }
+  loop()
+}
+export function stopGromzoDecisionWatchForTest(): void { if (timer) clearTimeout(timer); timer = null }
