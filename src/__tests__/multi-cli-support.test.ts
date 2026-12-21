@@ -5,6 +5,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import {
+  resolveHeadroomWrap,
+} from '../cli-providers.js'
+import {
   getCliTypeForModel,
   getCliProvider,
   listCliProviders,
@@ -405,9 +408,9 @@ describe('headroom integration: launcher, MCP config sync, and sandboxed install
         fakeHr,
         [
           '#!/usr/bin/env bash',
-          'if [ "$1" = "--version" ]; then echo "headroom 0.9.9"; exit 0; fi',
+          'if [ "$1" = "--version" ]; then echo "headroom 0.46.0"; exit 0; fi',
           'if [ "$1" = "wrap" ] && [ "$2" = "--help" ]; then',
-          '  echo "Supported tools: claude, codex, agy"',
+          '  echo "Supported tools: claude, codex, antigravity, agy"',
           '  exit 0',
           'fi',
           'exit 0',
@@ -422,12 +425,19 @@ describe('headroom integration: launcher, MCP config sync, and sandboxed install
       expect(info.available).toBe(true)
       expect(info.enabled).toBe(true)
       expect(info.binPath).toBe(fakeHr)
-      expect(info.version).toBe('headroom 0.9.9')
-      expect(info.wrapTargets).toEqual(expect.arrayContaining(['claude', 'codex', 'agy']))
+      expect(info.version).toBe('headroom 0.46.0')
+      expect(info.wrapTargets).toEqual(['claude', 'codex'])
 
       expect(resolveHeadroomLauncher('claude', "'/opt/bin/claude'", { env, homeDir: tmp })).toBe(`${fakeHr} wrap claude --`)
       expect(resolveHeadroomLauncher('codex', "'/opt/bin/codex'", { env, homeDir: tmp })).toBe(`${fakeHr} wrap codex --`)
-      expect(resolveHeadroomLauncher('agy', "'/opt/bin/agy'", { env, homeDir: tmp })).toBe(`${fakeHr} wrap agy --`)
+      // Headroom 0.46+ `wrap antigravity` only prints an IDE guide and rejects CLI args; agy must NOT auto-wrap
+      expect(resolveHeadroomWrap('agy', { env, homeDir: tmp })).toBeNull()
+      expect(resolveHeadroomLauncher('agy', "'/opt/bin/agy'", { env, homeDir: tmp })).toBe("'/opt/bin/agy'")
+
+      // Explicit opt-in enables agy wrapping
+      const agyOptInEnv = { ...env, MARVEEN_HEADROOM_WRAP_AGY: '1' }
+      expect(detectHeadroomInfo({ env: agyOptInEnv, homeDir: tmp }).wrapTargets).toEqual(['claude', 'codex', 'agy'])
+      expect(resolveHeadroomLauncher('agy', "'/opt/bin/agy'", { env: agyOptInEnv, homeDir: tmp })).toBe(`${fakeHr} wrap agy --`)
 
       // Custom OpenRouter/DeepSeek Anthropic Base URL skips Headroom proxy wrap on claude
       expect(resolveHeadroomLauncher('claude', "'/opt/bin/claude'", { hasCustomBaseUrl: true, env, homeDir: tmp })).toBe("'/opt/bin/claude'")

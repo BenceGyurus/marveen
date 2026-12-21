@@ -241,15 +241,15 @@ function probeHeadroomWrapTargets(headroomBin: string): Set<string> {
   const key = headroomCacheKey(headroomBin)
   const cached = headroomWrapProbeCache.get(key)
   if (cached) return cached
-  const targets = new Set<string>(['claude', 'codex'])
+  const targets = new Set<string>()
   try {
     const out = execFileSync(headroomBin, ['wrap', '--help'], {
       encoding: 'utf-8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
     }).toLowerCase()
-    if (/\bagy\b/.test(out)) targets.add('agy')
-    if (/\bantigravity\b/.test(out)) targets.add('antigravity')
+    if (/\bclaude\b/.test(out)) targets.add('claude')
+    if (/\bcodex\b/.test(out)) targets.add('codex')
   } catch {
     targets.clear()
   }
@@ -296,13 +296,10 @@ export function resolveHeadroomWrap(
   if (target && !supported.has(target)) {
     target = null
   }
-  if (!target && cliType === 'agy') {
-    if (env.MARVEEN_HEADROOM_WRAP_AGY === '1') {
-      target = 'agy'
-    } else {
-      if (supported.has('agy')) target = 'agy'
-      else if (supported.has('antigravity')) target = 'antigravity'
-    }
+  if (!target && cliType === 'agy' && env.MARVEEN_HEADROOM_WRAP_AGY === '1') {
+    // Headroom 0.46+ `wrap antigravity` only prints an IDE setup guide and rejects CLI passthrough args (exit 2).
+    // Never auto-wrap `agy` unless explicitly opted in.
+    target = (env.MARVEEN_HEADROOM_WRAP_AGY_TARGET || '').trim() || 'agy'
   }
 
   if (!target || !/^[a-zA-Z0-9_-]+$/.test(target)) return null
@@ -326,8 +323,10 @@ export function detectHeadroomInfo(opts: { env?: NodeJS.ProcessEnv; homeDir?: st
     version = out.split('\n')[0]?.trim() || null
   } catch { /* ignore */ }
   const targets = probeHeadroomWrapTargets(binPath)
-  const wrapTargets: CliType[] = ['claude', 'codex']
-  if (targets.has('agy') || targets.has('antigravity') || env.MARVEEN_HEADROOM_WRAP_AGY === '1') {
+  const wrapTargets: CliType[] = []
+  if (targets.has('claude')) wrapTargets.push('claude')
+  if (targets.has('codex')) wrapTargets.push('codex')
+  if (env.MARVEEN_HEADROOM_WRAP_AGY === '1') {
     wrapTargets.push('agy')
   }
   return { enabled, available: true, binPath, version, wrapTargets }
